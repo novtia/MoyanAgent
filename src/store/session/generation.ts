@@ -2,10 +2,7 @@ import type { AssistantBlock, MessageAbs, SessionWithMessagesAbs } from "../../t
 import { api } from "../../api/tauri";
 import { dispatchWorkspaceSync } from "../panelSync";
 import { useProject } from "../project";
-import {
-  cancelStreamFlushRaf,
-  streamingBuffers,
-} from "./streaming";
+import { clearSessionStreaming } from "./streaming";
 import { useSession } from "./store";
 
 export function isGenerationCancelled(e: unknown) {
@@ -24,8 +21,7 @@ export function getGenerationEpoch(sessionId: string) {
 export function bumpGenerationEpoch(sessionId: string) {
   const next = getGenerationEpoch(sessionId) + 1;
   generationEpochBySession.set(sessionId, next);
-  cancelStreamFlushRaf(sessionId);
-  streamingBuffers.delete(sessionId);
+  clearSessionStreaming(sessionId);
   const state = useSession.getState();
   if (state.activeId === sessionId && state.active) {
     useSession.setState({

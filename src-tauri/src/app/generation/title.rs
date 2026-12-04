@@ -118,6 +118,7 @@ pub(crate) fn title_system_prompt(s: &settings::Settings) -> String {
 /// so "what the message is about" survives and the path does not. Whitespace
 /// is collapsed to single spaces.
 pub(crate) fn title_source_text(prompt: &str) -> String {
+    let prompt = super::goal::strip_goal_prefix_for_title(prompt);
     let chars: Vec<char> = prompt.chars().collect();
     let mut out = String::new();
     let mut i = 0;

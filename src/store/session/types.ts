@@ -48,6 +48,8 @@ export interface GenerationStreamPayload {
   delta?: string;
   /** Agent flow chain stage boundary marker. */
   stage?: { agent_type: string; name?: string; index?: number };
+  /** `/goal` autonomous iteration boundary marker. */
+  goal_iteration?: { iteration: number; max_iterations?: number | null } | null;
   /** Agent-loop HTTP 429 retry notice. */
   retry?: {
     attempt: number;
@@ -75,12 +77,15 @@ export interface GenerationStatusPayload {
     | "batch_queued"
     | "batch_running"
     | "retrying"
+    | "goal_iterating"
     | "response"
     | string;
   elapsed_secs?: number;
   attempt?: number;
   max_retries?: number;
   delay_ms?: number;
+  iteration?: number;
+  max_iterations?: number | null;
 }
 
 export interface SummarySessionPayload {

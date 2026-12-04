@@ -151,6 +151,7 @@ fn check_url_scheme(url: Url) -> AppResult<Url> {
 /// public and private addresses is rejected outright rather than filtered, so
 /// nothing depends on which entry the connector would have picked.
 async fn resolve_public_addr(url: &Url) -> AppResult<SocketAddr> {
+    refuse_non_public_target(url)?;
     let host = url
         .host_str()
         .ok_or_else(|| AppError::Invalid("url must have a host".into()))?;
@@ -166,8 +167,9 @@ async fn resolve_public_addr(url: &Url) -> AppResult<SocketAddr> {
     let first = *addrs
         .first()
         .ok_or_else(|| AppError::Http(format!("fetch: `{host}` resolved to no address")))?;
+    let allow_fake_ip = host_may_use_tun_fake_ip(host);
     for addr in &addrs {
-        if !ip_is_public(addr.ip()) {
+        if !resolved_ip_allowed(addr.ip(), allow_fake_ip) {
             return Err(AppError::Invalid(format!(
                 "fetch: `{host}` resolves to the non-public address {} — refusing to fetch \
                  internal network resources",
@@ -176,6 +178,47 @@ async fn resolve_public_addr(url: &Url) -> AppResult<SocketAddr> {
         }
     }
     Ok(first)
+}
+
+/// True when `host` is a multi-label public-looking domain name (not an IP
+/// literal, localhost, or internal suffix) that a local TUN proxy (Clash /
+/// Mihomo / sing-box) may map to its `198.18.0.0/15` Fake-IP pool.
+fn host_may_use_tun_fake_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if !lower.contains('.')
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+        || is_blocked_metadata_host(&lower)
+    {
+        return false;
+    }
+    true
+}
+
+/// RFC 2544 benchmarking range (`198.18.0.0/15`), universally used as the
+/// Fake-IP pool by local TUN proxy drivers.
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => matches!(v4.octets(), [198, 18 | 19, _, _]),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| matches!(v4.octets(), [198, 18 | 19, _, _])),
+    }
+}
+
+fn resolved_ip_allowed(ip: IpAddr, allow_fake_ip: bool) -> bool {
+    ip_is_public(ip) || (allow_fake_ip && is_tun_fake_ip(ip))
 }
 
 /// Reject destinations that must never be fetched, even through a proxy:
@@ -518,5 +561,61 @@ mod tests {
         assert!(
             refuse_non_public_target(&parse_fetchable_url("https://1.1.1.1/").unwrap()).is_ok()
         );
+    }
+
+    #[test]
+    fn tun_fake_ip_is_allowed_only_for_public_domain_names() {
+        let fake_v4: IpAddr = "198.18.0.104".parse().unwrap();
+        let fake_v4_upper: IpAddr = "198.19.255.1".parse().unwrap();
+        let fake_v6_mapped: IpAddr = "::ffff:198.18.0.104".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let private: IpAddr = "192.168.1.1".parse().unwrap();
+
+        assert!(host_may_use_tun_fake_ip("www.rockstargames.com"));
+        assert!(resolved_ip_allowed(
+            fake_v4,
+            host_may_use_tun_fake_ip("www.rockstargames.com")
+        ));
+        assert!(resolved_ip_allowed(
+            fake_v4_upper,
+            host_may_use_tun_fake_ip("www.rockstargames.com")
+        ));
+        assert!(resolved_ip_allowed(
+            fake_v6_mapped,
+            host_may_use_tun_fake_ip("www.rockstargames.com")
+        ));
+        assert!(!resolved_ip_allowed(
+            loopback,
+            host_may_use_tun_fake_ip("www.rockstargames.com")
+        ));
+        assert!(!resolved_ip_allowed(
+            private,
+            host_may_use_tun_fake_ip("www.rockstargames.com")
+        ));
+
+        for blocked in [
+            "198.18.0.104",
+            "localhost",
+            "foo.localhost",
+            "router.local",
+            "service.internal",
+            "nas.lan",
+            "printer.home.arpa",
+            "metadata.google.internal",
+            "intranet",
+        ] {
+            assert!(
+                !host_may_use_tun_fake_ip(blocked),
+                "{blocked} must not use TUN Fake-IP exemption"
+            );
+            assert!(!resolved_ip_allowed(
+                fake_v4,
+                host_may_use_tun_fake_ip(blocked)
+            ));
+        }
+
+        // Literal 198.18.x.x URLs are still rejected outright.
+        let literal = parse_fetchable_url("http://198.18.0.104/").unwrap();
+        assert!(refuse_non_public_target(&literal).is_err());
     }
 }

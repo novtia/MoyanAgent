@@ -664,6 +664,14 @@ export type AssistantBlock =
     }
   | {
       /**
+       * Emitted when a `/goal` autonomous run enters a new iteration.
+       */
+      type: "goal_iteration";
+      iteration: number;
+      max_iterations?: number | null;
+    }
+  | {
+      /**
        * Emitted when a turn inside the agent loop hits HTTP 429 / rate limits
        * and automatically backs off to retry.
        */

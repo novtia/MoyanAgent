@@ -94,6 +94,11 @@ pub(crate) fn merge_tool_call_deltas(
         }
     }
 }
+/// Max characters emitted per `gen://stream` tool-argument delta event.
+/// Keeps batched dumps visually smooth without flooding WebView IPC with
+/// thousands of single-character events.
+const TOOL_ARG_DELTA_CHARS: usize = 32;
+
 /// Typewriter-split tool argument fragments so large CreateDoc/Write payloads
 /// don't appear as a one-shot dump when Ark batches them.
 pub(crate) fn emit_tool_arg_deltas(cb: &TextDeltaCallback, id: &str, name: &str, chunk: &str) {
@@ -112,11 +117,25 @@ pub(crate) fn emit_tool_arg_deltas(cb: &TextDeltaCallback, id: &str, name: &str,
         ));
         return;
     }
-    for ch in chunk.chars() {
+    let mut start = 0;
+    let mut count = 0;
+    for (idx, _) in chunk.char_indices() {
+        if count == TOOL_ARG_DELTA_CHARS {
+            (cb)(StreamDelta::tool_call(
+                id.to_string(),
+                name.to_string(),
+                chunk[start..idx].to_string(),
+            ));
+            start = idx;
+            count = 0;
+        }
+        count += 1;
+    }
+    if start < chunk.len() {
         (cb)(StreamDelta::tool_call(
             id.to_string(),
             name.to_string(),
-            ch.to_string(),
+            chunk[start..].to_string(),
         ));
     }
 }

@@ -41,7 +41,15 @@ import {
   scrollableAncestors,
   type ComposerEditorHandle,
   type MentionTriggerAnchor,
+  type SlashTriggerAnchor,
 } from "./mention";
+import {
+  ComposerGoalBar,
+  SlashCommandMenu,
+  filterSlashCommands,
+  parseGoalPrefix,
+  type SlashCommandDef,
+} from "./slash";
 import { askUserActiveReady } from "./askUser";
 import { ComposerAskUserBar } from "./ComposerAskUserBar";
 import { ComposerErrorBanner } from "./ComposerErrorBanner";
@@ -207,6 +215,8 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
   const [mentionCaretStyle, setMentionCaretStyle] = useState<
     CSSProperties | undefined
   >(undefined);
+  const [slashAnchor, setSlashAnchor] = useState<SlashTriggerAnchor | null>(null);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [modeOpen, setModeOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -224,16 +234,85 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
     setMentionCaretStyle(undefined);
   }, []);
 
+  const closeSlashMenu = useCallback(() => {
+    setSlashAnchor(null);
+    setSlashActiveIndex(0);
+  }, []);
+
+  const slashMatches = useMemo(
+    () => (slashAnchor ? filterSlashCommands(slashAnchor.query) : []),
+    [slashAnchor],
+  );
+
+  const slashCaretStyle = useMemo<CSSProperties | undefined>(() => {
+    if (!slashAnchor) return undefined;
+    return computeCaretMentionStyle(slashAnchor, null);
+  }, [slashAnchor]);
+
+  const selectSlashCommand = useCallback(
+    (cmd: SlashCommandDef) => {
+      editorRef.current?.replaceSlashTrigger(cmd.insertText);
+      closeSlashMenu();
+    },
+    [closeSlashMenu],
+  );
+
+  const onEditorSlashTrigger = useCallback(
+    (anchor: SlashTriggerAnchor | null) => {
+      if (!anchor) {
+        closeSlashMenu();
+        return;
+      }
+      closeMentionPanel();
+      setSlashAnchor(anchor);
+      setSlashActiveIndex(0);
+    },
+    [closeMentionPanel, closeSlashMenu],
+  );
+
+  const onEditorSlashKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>): boolean => {
+      if (!slashAnchor || slashMatches.length === 0) return false;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashActiveIndex((idx) => (idx + 1) % slashMatches.length);
+        return true;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashActiveIndex(
+          (idx) => (idx - 1 + slashMatches.length) % slashMatches.length,
+        );
+        return true;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        const cmd = slashMatches[slashActiveIndex] ?? slashMatches[0];
+        if (cmd) selectSlashCommand(cmd);
+        return true;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeSlashMenu();
+        return true;
+      }
+      return false;
+    },
+    [slashAnchor, slashMatches, slashActiveIndex, selectSlashCommand, closeSlashMenu],
+  );
+
   const onEditorMentionTrigger = useCallback(
     (anchor: MentionTriggerAnchor | null) => {
       if (!anchor) {
         closeMentionPanel();
         return;
       }
+      closeSlashMenu();
       setMentionAnchor(anchor);
       setMentionOpen(true);
     },
-    [closeMentionPanel],
+    [closeMentionPanel, closeSlashMenu],
   );
 
   const hasPendingAttachments = pendingAttachments.length > 0;
@@ -646,7 +725,22 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
       await send();
       return;
     }
-    if (!showVideoParams && !useSession.getState().composer.prompt.trim()) return;
+    const currentPrompt = useSession.getState().composer.prompt;
+    if (!showVideoParams && !currentPrompt.trim()) return;
+    if (!showVideoParams) {
+      const parsedGoal = parseGoalPrefix(currentPrompt);
+      if (parsedGoal?.error === "invalid_count") {
+        toast.error(t("slash.goalInvalidCount"));
+        editorRef.current?.focus();
+        return;
+      }
+      if (parsedGoal?.error === "empty_body") {
+        toast.info(t("slash.goalEmptyBody"));
+        editorRef.current?.focus();
+        return;
+      }
+    }
+    closeSlashMenu();
     await send();
   };
   const onSendButtonClick = () => {
@@ -993,6 +1087,7 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
         )}
 
         <ComposerAskUserBar />
+        {!answeringAskUser && !showVideoParams && <ComposerGoalBar />}
 
         <ComposerEditor
           ref={editorRef}
@@ -1006,7 +1101,23 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
           onSubmit={onSubmit}
           disabled={busy && !answeringAskUser}
           onMentionTrigger={onEditorMentionTrigger}
+          onSlashTrigger={
+            !answeringAskUser && !showVideoParams ? onEditorSlashTrigger : undefined
+          }
+          onSlashKeyDown={
+            !answeringAskUser && !showVideoParams ? onEditorSlashKeyDown : undefined
+          }
         />
+
+        {slashAnchor && slashMatches.length > 0 && (
+          <SlashCommandMenu
+            commands={slashMatches}
+            activeIndex={slashActiveIndex}
+            style={slashCaretStyle}
+            onSelect={selectSlashCommand}
+            onHover={setSlashActiveIndex}
+          />
+        )}
 
         <div className="composer-bar">
           <div className="composer-bar-left">

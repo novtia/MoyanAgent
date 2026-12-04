@@ -68,6 +68,15 @@ pub fn restore_timeline_from_blocks(blocks: &[Value]) -> Vec<TimelineSegment> {
 
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
+            Some("goal_iteration") => {
+                flush_tool_batch(
+                    &mut segments,
+                    &mut pending_prefix,
+                    &mut pending_thinking,
+                    &mut batch_calls,
+                    &mut batch_results,
+                );
+            }
             Some("agent_stage") => {
                 flush_tool_batch(
                     &mut segments,

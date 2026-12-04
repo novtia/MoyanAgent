@@ -5,6 +5,7 @@ import {
   MentionEditor,
   type MentionEditorHandle,
   type MentionTriggerAnchor,
+  type SlashTriggerAnchor,
 } from "./MentionEditor";
 import {
   mediaMentionKindFromMime,
@@ -18,6 +19,8 @@ export interface ComposerEditorProps {
   disabled?: boolean;
   placeholder: string;
   onMentionTrigger?: (anchor: MentionTriggerAnchor | null) => void;
+  onSlashTrigger?: (anchor: SlashTriggerAnchor | null) => void;
+  onSlashKeyDown?: (e: React.KeyboardEvent<HTMLDivElement>) => boolean;
 }
 
 /**
@@ -26,7 +29,14 @@ export interface ComposerEditorProps {
  */
 export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorProps>(
   function ComposerEditor(
-    { onSubmit, disabled, placeholder, onMentionTrigger },
+    {
+      onSubmit,
+      disabled,
+      placeholder,
+      onMentionTrigger,
+      onSlashTrigger,
+      onSlashKeyDown,
+    },
     forwardedRef,
   ) {
     const prompt = useSession((s) => s.composer.prompt);
@@ -72,6 +82,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
         placeholder={placeholder}
         disabled={disabled}
         onMentionTrigger={onMentionTrigger}
+        onSlashTrigger={onSlashTrigger}
+        onSlashKeyDown={onSlashKeyDown}
         mediaByPath={mediaByPath}
       />
     );

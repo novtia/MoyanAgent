@@ -1,9 +1,14 @@
 import { copyText } from "../../../utils/clipboard";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../../../api/tauri";
 import { useNotifySound } from "../../../store/notifySound";
 import { useSettings } from "../../../store/settings";
+import { SettingsSelectDropdown } from "../SettingsSelectDropdown";
+import {
+  normalizeSearchProviders,
+  searchProviderDisplayName,
+} from "../search/searchProviders";
 import type { AppInfo } from "../types";
 import { BackupCards } from "./BackupCards";
 import { PathRow } from "./PathRow";
@@ -42,6 +47,37 @@ export function SystemSection() {
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const webSearchEnabled = settings?.web_search_enabled ?? true;
+  const searchProviders = useMemo(
+    () => normalizeSearchProviders(settings?.web_search_providers),
+    [settings?.web_search_providers],
+  );
+  const rawSearchBackend = settings?.web_search_backend?.trim() || "local";
+  const webSearchBackend = useMemo(() => {
+    if (!rawSearchBackend || rawSearchBackend.toLowerCase() === "local") {
+      return "local";
+    }
+    const lower = rawSearchBackend.toLowerCase();
+    const match =
+      searchProviders.find(
+        (p) => p.enabled !== false && p.id.toLowerCase() === lower,
+      ) ??
+      searchProviders.find(
+        (p) => p.enabled !== false && p.kind.toLowerCase() === lower,
+      );
+    return match ? match.id : "local";
+  }, [rawSearchBackend, searchProviders]);
+  const webSearchBackendOptions = useMemo(
+    () => [
+      { value: "local", label: t("settings.search.backendLocal") },
+      ...searchProviders
+        .filter((p) => p.enabled !== false)
+        .map((p) => ({
+          value: p.id,
+          label: searchProviderDisplayName(p),
+        })),
+    ],
+    [searchProviders, t],
+  );
   const proxyEnabled = settings?.http_proxy_enabled ?? false;
   const [maxResults, setMaxResults] = useState(
     String(settings?.web_search_max_results ?? 5),
@@ -199,6 +235,25 @@ export function SystemSection() {
             >
               <span className="settings-toggle-thumb" />
             </button>
+          </div>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-main">
+            <div className="settings-row-title">
+              {t("settings.search.backendTitle")}
+            </div>
+            <div className="settings-row-desc">
+              {t("settings.search.backendDesc")}
+            </div>
+          </div>
+          <div className="settings-row-control">
+            <SettingsSelectDropdown
+              value={webSearchBackend}
+              options={webSearchBackendOptions}
+              ariaLabel={t("settings.search.backendTitle")}
+              onChange={(value) => void update({ web_search_backend: value })}
+            />
           </div>
         </div>
 

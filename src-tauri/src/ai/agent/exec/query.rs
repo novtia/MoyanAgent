@@ -30,6 +30,9 @@ pub struct QueryRequest {
     pub chat: ChatRequest,
     pub source: QuerySource,
     pub max_turns: Option<u32>,
+    /// When true, lifts the `DEFAULT_MAX_TURNS` (60) and `MAX_TODO_NUDGES` (32)
+    /// caps so `/goal` iterations are bounded only by the goal loop or abort signal.
+    pub unlimited_turns: bool,
     /// Optional per-request override for agent-loop 429 retries.
     /// `None` uses the live value configured in Settings.
     pub max_retries: Option<u32>,
@@ -54,6 +57,7 @@ impl QueryRequest {
             chat,
             source,
             max_turns: None,
+            unlimited_turns: false,
             max_retries: None,
             initial_attachments: Vec::new(),
             tool_anchor: Vec::new(),

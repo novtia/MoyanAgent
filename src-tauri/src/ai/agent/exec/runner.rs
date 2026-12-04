@@ -87,6 +87,8 @@ pub struct RunAgentParams {
     pub token_stats: Option<Arc<TokenStatsRecorder>>,
     /// Session content logger shared from [`AppState`].
     pub session_logger: Option<Arc<SessionLogger>>,
+    /// Lift the per-run tool-turn cap (`DEFAULT_MAX_TURNS`) for `/goal` runs.
+    pub unlimited_turns: bool,
 }
 
 /// Output of [`run_agent`].
@@ -137,6 +139,7 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
         rollback_request_id,
         token_stats,
         session_logger,
+        unlimited_turns,
     } = params;
 
     let agent_id = AgentId::new();
@@ -244,6 +247,7 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
         tools,
         initial_attachments,
         definition.max_turns,
+        unlimited_turns,
         definition.anchor_tools.clone(),
         on_text_delta,
         on_tool_event,
@@ -286,6 +290,7 @@ async fn drive(
     tools: Arc<ToolPool>,
     initial_attachments: Vec<Attachment>,
     max_turns: Option<u32>,
+    unlimited_turns: bool,
     tool_anchor: Vec<String>,
     on_text_delta: Option<TextDeltaCallback>,
     on_tool_event: Option<ToolEventCallback>,
@@ -294,6 +299,7 @@ async fn drive(
         chat: chat_request,
         source: context.query_source,
         max_turns,
+        unlimited_turns,
         max_retries: None,
         initial_attachments,
         tool_anchor,

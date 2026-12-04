@@ -3,6 +3,7 @@ import type { AssistantBlock } from "../../../types";
 import { highlightQuery } from "../../../utils/highlightQuery";
 import { AgentStageDivider } from "./AgentStageDivider";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { GoalIterationDivider } from "./GoalIterationDivider";
 import { RetryNoticeRow } from "./RetryNoticeRow";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { TodoMasterView } from "./TodoMasterView";
@@ -93,6 +94,15 @@ export function AssistantContent({
             <AgentStageDivider
               key={`stage:${i}`}
               label={block.name || block.agent_type}
+            />
+          );
+        }
+        if (block.type === "goal_iteration") {
+          return (
+            <GoalIterationDivider
+              key={`goal-iter:${block.iteration}:${i}`}
+              iteration={block.iteration}
+              maxIterations={block.max_iterations}
             />
           );
         }

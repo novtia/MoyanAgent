@@ -16,6 +16,13 @@ export const streamingBuffers = new Map<string, StreamBuffer>();
 export const cancellingSessions = new Set<string>();
 
 /**
+ * Sessions whose generation invoke has settled and are now reloading from DB.
+ * Blocks late queued `gen://stream` / `gen://tool` IPC events during the brief
+ * window before `busyBySession[sid]` flips to `false`.
+ */
+export const closingStreamSessions = new Set<string>();
+
+/**
  * Append a text/thinking delta to a block list.
  * Text: merge with trailing text block, else push.
  * Thinking: merge into the current segment's thinking block (after the last
@@ -75,6 +82,19 @@ const toolCallArgBuffers = new Map<string, string>();
 
 function toolCallArgKey(sessionId: string, id: string): string {
   return `${sessionId}:${id}`;
+}
+
+export function clearToolCallArgBuffers(sessionId: string) {
+  const prefix = `${sessionId}:`;
+  for (const key of toolCallArgBuffers.keys()) {
+    if (key.startsWith(prefix)) toolCallArgBuffers.delete(key);
+  }
+}
+
+export function clearSessionStreaming(sessionId: string) {
+  cancelStreamFlushRaf(sessionId);
+  streamingBuffers.delete(sessionId);
+  clearToolCallArgBuffers(sessionId);
 }
 
 function escapeRegExp(s: string): string {
@@ -405,8 +425,7 @@ function markChildSessionBusy(sessionId: string, busy: boolean) {
 }
 
 export async function reloadSessionIfViewing(sessionId: string) {
-  cancelStreamFlushRaf(sessionId);
-  streamingBuffers.delete(sessionId);
+  clearSessionStreaming(sessionId);
   const state = useSession.getState();
   if (state.activeId !== sessionId) return;
   try {

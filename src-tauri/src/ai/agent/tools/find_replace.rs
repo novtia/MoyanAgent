@@ -39,6 +39,8 @@ const MAX_BATCH_LISTED_MATCHES: usize = 40;
 const MAX_BATCH_RULES: usize = 50;
 /// Characters of surrounding text shown on each side of a listed hit.
 const CONTEXT_CHARS: usize = 20;
+/// Cap on per-hit pending diff rows so massive bulk renames don't bloat SQLite.
+const MAX_PER_HIT_PENDING_DIFFS: usize = 50;
 
 #[derive(Clone)]
 pub struct FindReplaceTool {
@@ -363,6 +365,13 @@ fn context_after(text: &str, byte: usize) -> String {
     text[byte..].chars().take(CONTEXT_CHARS).collect()
 }
 
+/// Expand a byte span to the enclosing line(s) (excluding surrounding `\n`).
+fn line_bounds(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
+    (line_start, line_end)
+}
+
 fn describe_hits(text: &str, hits: &[&Hit], include_rule_index: bool) -> Vec<Value> {
     hits.iter()
         .map(|h| {
@@ -548,22 +557,69 @@ impl Tool for FindReplaceTool {
             if let (Some(pool), Some(sid)) = (&self.pool, invocation.context.owner_session_id())
             {
                 if let Ok(conn) = pool.get() {
-                    let first = &hits[0];
-                    match pending_diff::insert(
-                        &conn,
-                        sid,
-                        &path_str,
-                        &text_before[first.start..first.end],
-                        &first.new,
-                        &text_before,
-                        &updated,
-                        Some(decoded.encoding.label()),
-                        decoded.had_bom,
-                        invocation.context.owner_request_id(),
-                    ) {
-                        Ok(Some(id)) => pending_diff_id = Some(id),
-                        Ok(None) => {}
-                        Err(e) => eprintln!("{TOOL_NAME}: failed to record pending diff: {e}"),
+                    if hits.len() <= MAX_PER_HIT_PENDING_DIFFS {
+                        let mut cur_text = text_before.clone();
+                        let mut delta: isize = 0;
+                        for hit in &hits {
+                            let old_slice = &text_before[hit.start..hit.end];
+                            if old_slice == hit.new {
+                                continue;
+                            }
+                            let start = (hit.start as isize + delta) as usize;
+                            let end = (hit.end as isize + delta) as usize;
+                            let mut next_text = String::with_capacity(
+                                cur_text.len().saturating_sub(end - start) + hit.new.len(),
+                            );
+                            next_text.push_str(&cur_text[..start]);
+                            next_text.push_str(&hit.new);
+                            next_text.push_str(&cur_text[end..]);
+
+                            let (b_start, b_end) = line_bounds(&cur_text, start, end);
+                            let (a_start, a_end) =
+                                line_bounds(&next_text, start, start + hit.new.len());
+                            match pending_diff::insert_merging(
+                                &conn,
+                                sid,
+                                &path_str,
+                                &cur_text[b_start..b_end],
+                                &next_text[a_start..a_end],
+                                &cur_text,
+                                &next_text,
+                                Some(decoded.encoding.label()),
+                                decoded.had_bom,
+                                invocation.context.owner_request_id(),
+                            ) {
+                                Ok(Some(id)) => pending_diff_id = Some(id),
+                                Ok(None) => break,
+                                Err(e) => {
+                                    eprintln!("{TOOL_NAME}: failed to record pending diff: {e}");
+                                    break;
+                                }
+                            }
+                            delta += hit.new.len() as isize - (hit.end - hit.start) as isize;
+                            cur_text = next_text;
+                        }
+                    } else {
+                        let first = &hits[0];
+                        let (b_start, b_end) = line_bounds(&text_before, first.start, first.end);
+                        let (a_start, a_end) =
+                            line_bounds(&updated, first.start, first.start + first.new.len());
+                        match pending_diff::insert(
+                            &conn,
+                            sid,
+                            &path_str,
+                            &text_before[b_start..b_end],
+                            &updated[a_start..a_end],
+                            &text_before,
+                            &updated,
+                            Some(decoded.encoding.label()),
+                            decoded.had_bom,
+                            invocation.context.owner_request_id(),
+                        ) {
+                            Ok(Some(id)) => pending_diff_id = Some(id),
+                            Ok(None) => {}
+                            Err(e) => eprintln!("{TOOL_NAME}: failed to record pending diff: {e}"),
+                        }
                     }
                 }
             }
@@ -1306,5 +1362,56 @@ mod tests {
             }
             other => panic!("expected FileUpdated effect, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn batch_replacements_record_per_hit_pending_diffs() {
+        let db = crate::data::db::test_support::TempDb::new("find-replace-pending-diffs");
+        let dir = test_dir();
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let name = format!("doc-{n}.txt");
+        std::fs::write(
+            dir.join(&name),
+            "第一行极淡的粉红\n第二行不变\n第三行她的脸离他极近。\n第四行极快地亲了一下",
+        )
+        .unwrap();
+        let ctx = ToolUseContextBuilder::new(AgentId::new(), dir)
+            .session_id("s-find-replace")
+            .build()
+            .0;
+
+        let tool =
+            FindReplaceTool::new(Arc::new(FileSnapshotStore::new())).with_pool(Arc::new(db.pool()));
+        let res = tool
+            .execute(ToolInvocation {
+                id: MessageId("fr".into()),
+                input: json!({
+                    "path": name,
+                    "replacements": [
+                        { "find": "极淡的粉红", "replace": "淡淡的粉红" },
+                        { "find": "极近", "replace": "很近" },
+                        { "find": "极快地", "replace": "飞快地" }
+                    ]
+                }),
+                context: ctx.as_ref(),
+            })
+            .await
+            .unwrap();
+        assert!(!res.is_error, "{:?}", res.content);
+        assert!(res.content["pending_diff_id"].is_string());
+
+        let conn = db.conn();
+        let rows = pending_diff::list_for_session(&conn, "s-find-replace").unwrap();
+        assert_eq!(rows.len(), 3, "each replaced line should get its own pending diff");
+        assert_eq!(rows[0].before_snippet, "第一行极淡的粉红");
+        assert_eq!(rows[0].after_snippet, "第一行淡淡的粉红");
+        assert_eq!(rows[1].before_snippet, "第三行她的脸离他极近。");
+        assert_eq!(rows[1].after_snippet, "第三行她的脸离他很近。");
+        assert_eq!(rows[2].before_snippet, "第四行极快地亲了一下");
+        assert_eq!(rows[2].after_snippet, "第四行飞快地亲了一下");
+        // Verify exact text_before -> text_after chain.
+        assert_eq!(rows[0].text_after, rows[1].text_before);
+        assert_eq!(rows[1].text_after, rows[2].text_before);
+        assert_eq!(rows[2].text_after, disk(&ctx, &name));
     }
 }

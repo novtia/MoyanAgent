@@ -445,6 +445,7 @@ impl AgentTool {
             rollback_request_id: parent_ctx.and_then(|c| c.owner_request_id().map(str::to_string)),
             token_stats: parent_ctx.and_then(|c| c.token_stats.clone()),
             session_logger: parent_ctx.and_then(|c| c.session_logger.clone()),
+            unlimited_turns: false,
         })
         .await;
 

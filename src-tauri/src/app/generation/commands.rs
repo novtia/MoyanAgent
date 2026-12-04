@@ -15,7 +15,10 @@ use crate::app::messages::reload_message;
 use crate::app::reader_paths::session_project_cwd;
 use crate::app::state::AppState;
 
-use super::engine::{generation_abort_lock, run_agent_chain, run_cancellable_generation};
+use super::engine::{
+    generation_abort_lock, run_agent_chain, run_cancellable_generation, run_goal_loop,
+};
+use super::goal;
 use super::params::{effective_agent_chain, resolve_session_generation};
 use super::streaming::{
     new_stream_blocks, persist_streamed_assistant_snapshot, snapshot_stream_blocks,
@@ -342,6 +345,12 @@ pub async fn generate_image(
     app: AppHandle,
     req: GenerateReq,
 ) -> Result<GenerateResult, AppError> {
+    let goal_command = goal::parse_goal_command(&req.prompt)?;
+    let effective_prompt = goal_command
+        .as_ref()
+        .map(|g| g.goal_prompt.as_str())
+        .unwrap_or(req.prompt.as_str());
+
     // 1) gather settings + attachment bytes + history synchronously
     let (
         chat_request,
@@ -419,7 +428,7 @@ pub async fn generate_image(
         let mut chat_request = router::build_chat_request(
             &resolved.provider,
             &resolved.model,
-            req.prompt.clone(),
+            effective_prompt.to_string(),
             atts,
             session_prompt.clone(),
             hist,
@@ -430,7 +439,7 @@ pub async fn generate_image(
         crate::ai::agent::exec::engine::inject_skill_cites_from_prompt(
             &app,
             &mut chat_request,
-            &req.prompt,
+            effective_prompt,
             &s.enabled_skill_ids,
         );
         (
@@ -587,45 +596,67 @@ pub async fn generate_image(
         user_msg.id.clone(),
     );
     let result = crate::ai::providers::vertex_batch::with_status_emitter(batch_emitter, async {
-        match agent_chain
-            .as_ref()
-            .filter(|chain| !is_video_generation && !chain.is_empty())
-        {
-            Some(chain) => {
-                run_agent_chain(
-                    &state,
-                    &app,
-                    &req.session_id,
-                    &user_msg.id,
-                    chain,
-                    generation_agent,
-                    &req.prompt,
-                    chat_request,
-                    &resolved_provider,
-                    &resolved_model,
-                    &session_prompt,
-                    &params,
-                    project_cwd,
-                    &stream_blocks,
-                    on_text_delta,
-                    on_tool_event,
-                )
-                .await
-            }
-            None => {
-                run_cancellable_generation(
-                    &state,
-                    &req.session_id,
-                    generation_agent,
-                    req.prompt.clone(),
-                    chat_request,
-                    Some(on_text_delta),
-                    Some(on_tool_event),
-                    project_cwd,
-                    None,
-                    Some(&user_msg.id),
-                )
-                .await
+        if let Some(goal_cmd) = goal_command.as_ref().filter(|_| !is_video_generation) {
+            run_goal_loop(
+                &state,
+                &app,
+                &req.session_id,
+                &user_msg.id,
+                goal_cmd,
+                agent_chain.as_deref(),
+                generation_agent,
+                chat_request,
+                &resolved_provider,
+                &resolved_model,
+                &session_prompt,
+                &params,
+                project_cwd,
+                &stream_blocks,
+                on_text_delta,
+                on_tool_event,
+            )
+            .await
+        } else {
+            match agent_chain
+                .as_ref()
+                .filter(|chain| !is_video_generation && !chain.is_empty())
+            {
+                Some(chain) => {
+                    run_agent_chain(
+                        &state,
+                        &app,
+                        &req.session_id,
+                        &user_msg.id,
+                        chain,
+                        generation_agent,
+                        &req.prompt,
+                        chat_request,
+                        &resolved_provider,
+                        &resolved_model,
+                        &session_prompt,
+                        &params,
+                        project_cwd,
+                        &stream_blocks,
+                        on_text_delta,
+                        on_tool_event,
+                    )
+                    .await
+                }
+                None => {
+                    run_cancellable_generation(
+                        &state,
+                        &req.session_id,
+                        generation_agent,
+                        req.prompt.clone(),
+                        chat_request,
+                        Some(on_text_delta),
+                        Some(on_tool_event),
+                        project_cwd,
+                        None,
+                        Some(&user_msg.id),
+                    )
+                    .await
+                }
             }
         }
     })
@@ -824,6 +855,11 @@ pub async fn regenerate_image(
     if prompt.trim().is_empty() && user_msg_existing.images.is_empty() {
         return Err(AppError::Invalid("用户消息没有提示词或媒体附件".into()));
     }
+    let goal_command = goal::parse_goal_command(prompt)?;
+    let effective_prompt = goal_command
+        .as_ref()
+        .map(|g| g.goal_prompt.as_str())
+        .unwrap_or(prompt);
 
     // Reclaim writes and trace entries from any previous attempt at this same
     // turn (including cancelled / errored runs or resends where no assistant
@@ -923,7 +959,7 @@ pub async fn regenerate_image(
         let mut chat_request = router::build_chat_request(
             &resolved.provider,
             &resolved.model,
-            prompt.to_string(),
+            effective_prompt.to_string(),
             atts,
             session_prompt.clone(),
             hist,
@@ -936,7 +972,7 @@ pub async fn regenerate_image(
         crate::ai::agent::exec::engine::inject_skill_cites_from_prompt(
             &app,
             &mut chat_request,
-            &prompt,
+            effective_prompt,
             &s.enabled_skill_ids,
         );
         (
@@ -1038,45 +1074,67 @@ pub async fn regenerate_image(
         req.user_message_id.clone(),
     );
     let result = crate::ai::providers::vertex_batch::with_status_emitter(batch_emitter, async {
-        match agent_chain
-            .as_ref()
-            .filter(|chain| !is_video_generation && !chain.is_empty())
-        {
-            Some(chain) => {
-                run_agent_chain(
-                    &state,
-                    &app,
-                    &req.session_id,
-                    &req.user_message_id,
-                    chain,
-                    generation_agent,
-                    prompt,
-                    chat_request,
-                    &resolved_provider,
-                    &resolved_model,
-                    &session_prompt,
-                    &params,
-                    project_cwd,
-                    &stream_blocks,
-                    on_text_delta,
-                    on_tool_event,
-                )
-                .await
-            }
-            None => {
-                run_cancellable_generation(
-                    &state,
-                    &req.session_id,
-                    generation_agent,
-                    prompt.to_string(),
-                    chat_request,
-                    Some(on_text_delta),
-                    Some(on_tool_event),
-                    project_cwd,
-                    None,
-                    Some(&req.user_message_id),
-                )
-                .await
+        if let Some(goal_cmd) = goal_command.as_ref().filter(|_| !is_video_generation) {
+            run_goal_loop(
+                &state,
+                &app,
+                &req.session_id,
+                &req.user_message_id,
+                goal_cmd,
+                agent_chain.as_deref(),
+                generation_agent,
+                chat_request,
+                &resolved_provider,
+                &resolved_model,
+                &session_prompt,
+                &params,
+                project_cwd,
+                &stream_blocks,
+                on_text_delta,
+                on_tool_event,
+            )
+            .await
+        } else {
+            match agent_chain
+                .as_ref()
+                .filter(|chain| !is_video_generation && !chain.is_empty())
+            {
+                Some(chain) => {
+                    run_agent_chain(
+                        &state,
+                        &app,
+                        &req.session_id,
+                        &req.user_message_id,
+                        chain,
+                        generation_agent,
+                        prompt,
+                        chat_request,
+                        &resolved_provider,
+                        &resolved_model,
+                        &session_prompt,
+                        &params,
+                        project_cwd,
+                        &stream_blocks,
+                        on_text_delta,
+                        on_tool_event,
+                    )
+                    .await
+                }
+                None => {
+                    run_cancellable_generation(
+                        &state,
+                        &req.session_id,
+                        generation_agent,
+                        prompt.to_string(),
+                        chat_request,
+                        Some(on_text_delta),
+                        Some(on_tool_event),
+                        project_cwd,
+                        None,
+                        Some(&req.user_message_id),
+                    )
+                    .await
+                }
             }
         }
     })

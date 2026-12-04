@@ -1181,6 +1181,48 @@ button.doc-row-head:disabled {
   border-radius: 3px;
 }
 
+.find-replace-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.find-replace-hunk {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.find-replace-hunk + .find-replace-hunk {
+  padding-top: 6px;
+  border-top: 1px dashed color-mix(in srgb, var(--line) 70%, transparent);
+}
+.find-replace-loc {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--ink-mute);
+  padding-left: 22px;
+  user-select: none;
+}
+.find-replace-ctx {
+  opacity: 0.65;
+}
+.diff-line.del .find-replace-mark {
+  background: color-mix(in srgb, var(--rose-500) 20%, transparent);
+  border-radius: 2px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+.diff-line.add .find-replace-mark {
+  background: color-mix(in srgb, var(--green-500) 22%, transparent);
+  border-radius: 2px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+.find-replace-more {
+  font-size: 11px;
+  color: var(--ink-mute);
+  padding: 2px 0 0 22px;
+}
+
 .del-line {
   display: flex;
   align-items: center;
@@ -2603,3 +2645,60 @@ button.flow-head:disabled {
 }
 
 
+
+/* ───── /goal iteration divider & completion card ───── */
+.goal-iteration-chip {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  color: var(--accent);
+}
+
+.goal-complete-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 8px 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--ok, #2e9e5b) 35%, var(--line));
+  background: color-mix(in srgb, var(--ok, #2e9e5b) 9%, transparent);
+}
+
+.goal-complete-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--ok, #2e9e5b);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.goal-complete-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+.goal-complete-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.goal-complete-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ok, #2e9e5b);
+}
+
+.goal-complete-summary {
+  font-size: 12.5px;
+  color: var(--ink-soft, var(--ink));
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

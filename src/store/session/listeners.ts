@@ -3,8 +3,9 @@ import {
   appendDelta,
   applyStreamingToolCallDelta,
   applyToolEvent,
-  cancelStreamFlushRaf,
   cancellingSessions,
+  clearSessionStreaming,
+  closingStreamSessions,
   reloadSessionIfViewing,
   scheduleStreamingMessageSync,
   streamingBuffers,
@@ -40,6 +41,12 @@ export function ensureGenerationStreamListener() {
         event.payload?.max_retries !== undefined
       ) {
         next[sessionId] = `retrying:${event.payload.attempt}:${event.payload.max_retries}`;
+      } else if (
+        phase === "goal_iterating" &&
+        event.payload?.iteration !== undefined
+      ) {
+        const cap = event.payload.max_iterations ?? "inf";
+        next[sessionId] = `goal_iterating:${event.payload.iteration}:${cap}`;
       } else if (event.payload?.elapsed_secs !== undefined && (phase === "batch_queued" || phase === "batch_running")) {
         next[sessionId] = `${phase}:${event.payload.elapsed_secs}`;
       } else {
@@ -57,15 +64,27 @@ export function ensureGenerationStreamListener() {
     listen<GenerationStreamPayload>("gen://stream", (event) => {
       const payload = event.payload;
       const sessionId = payload.session_id;
-      if (sessionId && cancellingSessions.has(sessionId)) return;
+      if (
+        !sessionId ||
+        cancellingSessions.has(sessionId) ||
+        closingStreamSessions.has(sessionId) ||
+        !useSession.getState().busyBySession[sessionId]
+      ) {
+        return;
+      }
       const textDelta = payload.text_delta ?? payload.delta ?? "";
       const thinkingDelta = payload.thinking_delta ?? "";
       const stage = payload.stage;
+      const goalIteration = payload.goal_iteration ?? null;
       const retry = payload.retry ?? null;
       const toolCallDelta = payload.tool_call_delta ?? null;
       if (
-        !sessionId ||
-        (!textDelta && !thinkingDelta && !stage && !retry && !toolCallDelta)
+        !textDelta &&
+        !thinkingDelta &&
+        !stage &&
+        !goalIteration &&
+        !retry &&
+        !toolCallDelta
       )
         return;
 
@@ -95,6 +114,13 @@ export function ensureGenerationStreamListener() {
           agent_type: stage.agent_type,
           name: stage.name,
           index: stage.index,
+        });
+      }
+      if (goalIteration) {
+        nextBlocks.push({
+          type: "goal_iteration",
+          iteration: goalIteration.iteration,
+          max_iterations: goalIteration.max_iterations ?? null,
         });
       }
       if (retry) {
@@ -130,8 +156,14 @@ export function ensureGenerationStreamListener() {
     listen<ToolEventPayload>("gen://tool", (event) => {
       const payload = event.payload;
       const sessionId = payload.session_id;
-      if (!sessionId) return;
-      if (cancellingSessions.has(sessionId)) return;
+      if (
+        !sessionId ||
+        cancellingSessions.has(sessionId) ||
+        closingStreamSessions.has(sessionId) ||
+        !useSession.getState().busyBySession[sessionId]
+      ) {
+        return;
+      }
       const curPhase = useSession.getState().generationPhaseBySession[sessionId];
       if (curPhase?.startsWith("retrying:")) {
         const nextPhase = { ...useSession.getState().generationPhaseBySession };
@@ -239,8 +271,7 @@ export function ensureGenerationStreamListener() {
 
       if (status === "refresh" || status === "completed" || status === "failed") {
         if (useSession.getState().activeId === childId) {
-          cancelStreamFlushRaf(childId);
-          streamingBuffers.delete(childId);
+          clearSessionStreaming(childId);
           void reloadSessionIfViewing(childId);
         }
       }

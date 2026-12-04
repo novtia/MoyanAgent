@@ -656,17 +656,31 @@ fn strip_stream_function_call_config(body: &mut Value) {
 }
 
 pub(crate) async fn generate_google_stream(
-    request: ChatRequest,
+    mut request: ChatRequest,
     on_text_delta: TextDeltaCallback,
     auth: GoogleAuthStyle,
 ) -> AppResult<GenerateResponse> {
-    let url = gemini_url(&request.provider.endpoint, &request.model, true);
     let mut body = build_body(&request, true);
     let provider_label = provider_label(&request);
     let client = crate::ai::providers::build_chat_client()?;
     let mut stripped_arg_stream = false;
+    let is_vertex = is_vertex_sdk(&request);
+
+    let rotate_vertex_on_retry = |req: &mut ChatRequest, attempt: usize| {
+        if !is_vertex {
+            return;
+        }
+        if let Some(next) = crate::ai::providers::vertex::rotate_vertex_endpoint(&req.provider.endpoint) {
+            eprintln!(
+                "[vertex-retry] stream attempt {attempt}/{MAX_ATTEMPTS} rotating endpoint: {} -> {next}",
+                req.provider.endpoint
+            );
+            req.provider.endpoint = next;
+        }
+    };
 
     for attempt in 1..=MAX_ATTEMPTS {
+        let url = gemini_url(&request.provider.endpoint, &request.model, true);
         if attempt == 1 {
             debug_log_upstream_request(&provider_label, &url, &body);
         }
@@ -686,6 +700,7 @@ pub(crate) async fn generate_google_stream(
             Ok(r) => r,
             Err(err) => {
                 if attempt < MAX_ATTEMPTS && should_retry_transport(&err) {
+                    rotate_vertex_on_retry(&mut request, attempt);
                     sleep_for_attempt(attempt).await;
                     continue;
                 }
@@ -717,6 +732,7 @@ pub(crate) async fn generate_google_stream(
                         emitted.load(Ordering::Relaxed),
                     ) =>
                 {
+                    rotate_vertex_on_retry(&mut request, attempt);
                     sleep_for_attempt(attempt).await;
                     continue;
                 }
@@ -728,6 +744,7 @@ pub(crate) async fn generate_google_stream(
             Ok(txt) => txt,
             Err(err) => {
                 if attempt < MAX_ATTEMPTS && should_retry_transport(&err) {
+                    rotate_vertex_on_retry(&mut request, attempt);
                     sleep_for_attempt(attempt).await;
                     continue;
                 }
@@ -741,6 +758,7 @@ pub(crate) async fn generate_google_stream(
             continue;
         }
         if attempt < MAX_ATTEMPTS && should_retry_http_error(status, &msg) {
+            rotate_vertex_on_retry(&mut request, attempt);
             sleep_for_attempt(attempt).await;
             continue;
         }

@@ -27,6 +27,7 @@ pub mod edit;
 pub mod effects;
 pub mod fix_tool_call;
 pub mod fs;
+pub mod goal_complete;
 pub mod grep;
 pub mod list_files;
 pub mod natural_name;

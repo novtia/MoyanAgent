@@ -5,7 +5,9 @@ import { AskUserChip } from "./AskUserChip";
 import { BashToolCard } from "./BashToolCard";
 import { ConsultRolesChip } from "./ConsultRolesChip";
 import { DeleteDocCard } from "./DeleteDocCard";
+import { FindReplaceCard } from "./FindReplaceCard";
 import { FixToolCallCard } from "./FixToolCallCard";
+import { GoalCompleteCard } from "./GoalCompleteCard";
 import { GrepToolCard } from "./GrepToolCard";
 import { ListFilesCard } from "./ListFilesCard";
 import { NovelAIToolCard } from "./NovelAIToolCard";
@@ -26,6 +28,7 @@ const TOOL_REGISTRY: Record<string, ComponentType<ToolCardProps>> = {
   CreateDoc: StreamingDocCard,
   FixToolCall: FixToolCallCard,
   Edit: StreamingDocCard,
+  FindReplace: FindReplaceCard,
   Write: StreamingDocCard,
   Read: ReadToolCard,
   Delete: DeleteDocCard,
@@ -41,6 +44,7 @@ const TOOL_REGISTRY: Record<string, ComponentType<ToolCardProps>> = {
   RoleState: RoleStateChip,
   ConsultRoles: ConsultRolesChip,
   AskUser: AskUserChip,
+  GoalComplete: GoalCompleteCard,
 };
 
 export function resolveToolComponent(

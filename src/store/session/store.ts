@@ -58,8 +58,9 @@ import { ensureGenerationStreamListener } from "./listeners";
 import { activeModelCapabilities } from "./modelCapabilities";
 import {
   applyStreamBufferToMessages,
-  cancelStreamFlushRaf,
   cancellingSessions,
+  clearSessionStreaming,
+  closingStreamSessions,
   freezeStreamingUi,
   streamingBuffers,
 } from "./streaming";
@@ -177,8 +178,7 @@ export const useSession = create<SessionStore>((set, get) => {
     // the user is viewing another session. A leftover buffer would otherwise
     // be picked up by the next generation in this session and render the
     // previous assistant reply as part of the new streaming message.
-    cancelStreamFlushRaf(sessionId);
-    streamingBuffers.delete(sessionId);
+    clearSessionStreaming(sessionId);
     if (get().activeId !== sessionId) return;
     try {
       const current = get().active;
@@ -317,11 +317,11 @@ export const useSession = create<SessionStore>((set, get) => {
       });
     }
 
-    // If this session is still generating (or already has a live buffer),
-    // restore buffered streaming content accumulated while away.
+    // If this session is still generating, restore buffered streaming content
+    // accumulated while away. Never attach a leftover buffer to an idle session.
     let messagesWithBuffer = data.messages;
     const buf = streamingBuffers.get(id);
-    if ((isBusy || buf) && buf && buf.blocks.length > 0) {
+    if (isBusy && buf && buf.blocks.length > 0) {
       messagesWithBuffer = applyStreamBufferToMessages(data.messages, id, buf);
     }
 
@@ -408,7 +408,8 @@ export const useSession = create<SessionStore>((set, get) => {
     await api.deleteSession(id);
     askUserPendingBySession.delete(id);
     composerDrafts.delete(id);
-    streamingBuffers.delete(id);
+    clearSessionStreaming(id);
+    closingStreamSessions.delete(id);
     if (get().activeId === id) {
       if (parentId) {
         await get().switchTo(parentId);
@@ -535,7 +536,7 @@ export const useSession = create<SessionStore>((set, get) => {
       if (get().activeId !== sid) return -1;
       const buf = streamingBuffers.get(sid);
       let messages = data.messages;
-      if (buf && buf.blocks.length > 0) {
+      if (get().busyBySession[sid] && buf && buf.blocks.length > 0) {
         messages = applyStreamBufferToMessages(data.messages, sid, buf);
       }
       const outline = get().outline.length
@@ -1189,6 +1190,7 @@ export const useSession = create<SessionStore>((set, get) => {
       ? coerceVideoModeForMedia(c.videoMode, inputMedia, text)
       : null;
     if (videoModel && !effectiveVideoMode) return;
+    closingStreamSessions.delete(sid);
     setSessionBusy(sid, true);
     ensureGenerationStreamListener();
     const run = (async () => {
@@ -1212,6 +1214,7 @@ export const useSession = create<SessionStore>((set, get) => {
           effectiveSessionForLog(a.session),
         );
         if (epoch !== getGenerationEpoch(sid)) return;
+        closingStreamSessions.add(sid);
         await reloadActiveSessionIfViewing(sid);
         // regenerate_image also rolls back writes left by an earlier attempt at
         // this turn, which no tool event covers.
@@ -1219,6 +1222,7 @@ export const useSession = create<SessionStore>((set, get) => {
         await get().refreshList();
       } catch (e: unknown) {
         if (epoch !== getGenerationEpoch(sid)) return;
+        closingStreamSessions.add(sid);
         if (isGenerationCancelled(e)) {
           // The backend persists the interrupted turn itself (it holds the
           // same block buffer that fed this UI), so saving here too would
@@ -1235,7 +1239,6 @@ export const useSession = create<SessionStore>((set, get) => {
         await get().refreshList();
       } finally {
         const wasCancelled = cancellingSessions.has(sid);
-        cancellingSessions.delete(sid);
         if (epoch === getGenerationEpoch(sid)) {
           // Only remind when the run finished in the background: not user-
           // cancelled, and the user had already left this session.
@@ -1244,6 +1247,8 @@ export const useSession = create<SessionStore>((set, get) => {
           if (remindInBackground) markSessionFinished(sid);
           if (!wasCancelled) playNotifySound();
         }
+        cancellingSessions.delete(sid);
+        closingStreamSessions.delete(sid);
       }
     })();
     await trackGenerationFlight(sid, run);
@@ -1383,6 +1388,7 @@ export const useSession = create<SessionStore>((set, get) => {
     });
     // Clear the saved draft once the message is sent.
     composerDrafts.delete(sid);
+    closingStreamSessions.delete(sid);
     setSessionBusy(sid, true);
     ensureGenerationStreamListener();
 
@@ -1413,10 +1419,12 @@ export const useSession = create<SessionStore>((set, get) => {
           sessionForLog,
         );
         if (epoch !== getGenerationEpoch(sid)) return;
+        closingStreamSessions.add(sid);
         await reloadActiveSessionIfViewing(sid);
         await get().refreshList();
       } catch (e: unknown) {
         if (epoch !== getGenerationEpoch(sid)) return;
+        closingStreamSessions.add(sid);
         if (isGenerationCancelled(e)) {
           // Interrupted turns are recorded by the backend; see the matching
           // note in `regenerate`.
@@ -1434,7 +1442,6 @@ export const useSession = create<SessionStore>((set, get) => {
         await get().refreshList();
       } finally {
         const wasCancelled = cancellingSessions.has(sid);
-        cancellingSessions.delete(sid);
         if (epoch === getGenerationEpoch(sid)) {
           // Only remind when the run finished in the background: not user-
           // cancelled, and the user had already left this session.
@@ -1443,6 +1450,8 @@ export const useSession = create<SessionStore>((set, get) => {
           if (remindInBackground) markSessionFinished(sid);
           if (!wasCancelled) playNotifySound();
         }
+        cancellingSessions.delete(sid);
+        closingStreamSessions.delete(sid);
       }
     })();
     await trackGenerationFlight(sid, run);

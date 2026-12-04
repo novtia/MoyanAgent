@@ -64,6 +64,15 @@ export function ToolGlyph({ tool }: { tool: string }) {
           <path d="m14.2 14.6 4.6-4.6 1.7 1.7-4.6 4.6h-1.7z" />
         </Icon>
       );
+    case "FindReplace":
+      return (
+        <Icon>
+          <circle cx="9.2" cy="9.2" r="4.2" />
+          <path d="m12.3 12.3 2.5 2.5" />
+          <path d="M13 18.5h6.5" />
+          <path d="m17 16 2.5 2.5L17 21" />
+        </Icon>
+      );
     case "Delete":
       return (
         <Icon>

@@ -50,6 +50,7 @@ export interface MentionEditorHandle {
     moveExisting?: boolean,
   ) => void;
   replaceSkillCiteTrigger: (ref: SkillCiteRef) => void;
+  replaceSlashTrigger: (replacement: string) => void;
   removeMention: (path: string, notify?: boolean) => boolean;
   removeAllMentions: (path: string, notify?: boolean) => boolean;
   rememberSelection: () => void;
@@ -59,6 +60,13 @@ export interface MentionTriggerAnchor {
   left: number;
   top: number;
   bottom: number;
+}
+
+export interface SlashTriggerAnchor {
+  left: number;
+  top: number;
+  bottom: number;
+  query: string;
 }
 
 export interface MentionEditorProps {
@@ -74,6 +82,9 @@ export interface MentionEditorProps {
   autoFocus?: boolean;
   onRemoveMention?: (path: string, hasRemaining: boolean) => void;
   onMentionTrigger?: (anchor: MentionTriggerAnchor | null) => void;
+  onSlashTrigger?: (anchor: SlashTriggerAnchor | null) => void;
+  /** Return true if the key event was handled by an open slash menu. */
+  onSlashKeyDown?: (e: React.KeyboardEvent<HTMLDivElement>) => boolean;
   mediaByPath?: Record<string, MentionMediaRenderData>;
 }
 
@@ -98,6 +109,8 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
       autoFocus,
       onRemoveMention,
       onMentionTrigger,
+      onSlashTrigger,
+      onSlashKeyDown,
       mediaByPath = {},
     },
     forwardedRef,
@@ -108,6 +121,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
     const didInitRef = useRef(false);
     const savedRangeRef = useRef<Range | null>(null);
     const triggerRangeRef = useRef<Range | null>(null);
+    const slashTriggerRangeRef = useRef<Range | null>(null);
 
     const updateEmptyState = useCallback((root: HTMLElement, text: string) => {
       root.setAttribute("data-empty", text.length === 0 ? "true" : "false");
@@ -186,6 +200,70 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
         bottom: rect.bottom,
       });
     }, [onMentionTrigger]);
+
+    const updateSlashTrigger = useCallback(() => {
+      if (!onSlashTrigger) return;
+      const root = rootRef.current;
+      const selection = window.getSelection();
+      const close = () => {
+        if (slashTriggerRangeRef.current) {
+          slashTriggerRangeRef.current = null;
+          onSlashTrigger(null);
+        }
+      };
+      if (
+        !root ||
+        !selection ||
+        selection.rangeCount === 0 ||
+        !selection.isCollapsed ||
+        !root.contains(selection.anchorNode)
+      ) {
+        close();
+        return;
+      }
+      const caret = selection.getRangeAt(0);
+      const container = caret.startContainer;
+      const offset = caret.startOffset;
+      if (container.nodeType !== Node.TEXT_NODE || offset < 1) {
+        close();
+        return;
+      }
+      // Only trigger when the slash token is at the very start of the editor
+      // (no preceding non-empty text or chip nodes before this text node).
+      let prev = container.previousSibling;
+      while (prev) {
+        if ((prev.textContent ?? "").length > 0 || prev.nodeType === Node.ELEMENT_NODE) {
+          close();
+          return;
+        }
+        prev = prev.previousSibling;
+      }
+      if (container.parentNode !== root) {
+        close();
+        return;
+      }
+      const beforeCaret = (container.textContent ?? "").slice(0, offset);
+      const match = beforeCaret.match(/^\/([a-zA-Z]*)$/);
+      if (!match) {
+        close();
+        return;
+      }
+      const slashRange = document.createRange();
+      slashRange.setStart(container, 0);
+      slashRange.setEnd(container, offset);
+      slashTriggerRangeRef.current = slashRange;
+      savedRangeRef.current = caret.cloneRange();
+
+      const slashRect = slashRange.getBoundingClientRect();
+      const caretRect = caret.getBoundingClientRect();
+      const rect = slashRect.width || slashRect.height ? slashRect : caretRect;
+      onSlashTrigger({
+        left: rect.left,
+        top: rect.top,
+        bottom: rect.bottom,
+        query: match[1] ?? "",
+      });
+    }, [onSlashTrigger]);
 
     const insertMentionAtSelection = useCallback(
       (
@@ -485,6 +563,32 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
           insertSkillCiteAtSelection(ref);
           onMentionTrigger?.(null);
         },
+        replaceSlashTrigger: (replacement: string) => {
+          const root = rootRef.current;
+          if (!root) return;
+          const slashRange = slashTriggerRangeRef.current;
+          root.focus();
+          const sel = window.getSelection();
+          let range: Range;
+          if (slashRange && root.contains(slashRange.commonAncestorContainer)) {
+            range = slashRange;
+            range.deleteContents();
+          } else {
+            range = document.createRange();
+            range.selectNodeContents(root);
+            range.collapse(true);
+          }
+          const textNode = document.createTextNode(replacement);
+          range.insertNode(textNode);
+          range.setStartAfter(textNode);
+          range.collapse(true);
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          slashTriggerRangeRef.current = null;
+          savedRangeRef.current = range.cloneRange();
+          syncFromDom();
+          onSlashTrigger?.(null);
+        },
         removeMention: (path: string, notify = true) => {
           const root = rootRef.current;
           if (!root) return false;
@@ -522,6 +626,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
         compactMediaMentionIndexes,
         mediaByPath,
         onMentionTrigger,
+        onSlashTrigger,
         onRemoveMention,
         rememberSelection,
         syncFromDom,
@@ -553,6 +658,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
           for (const path of removed) onRemoveMention?.(path, false);
           rememberSelection();
           updateMentionTrigger();
+          updateSlashTrigger();
         }}
         onBlur={rememberSelection}
         onCompositionStart={() => {
@@ -561,10 +667,12 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
         onKeyUp={() => {
           rememberSelection();
           updateMentionTrigger();
+          updateSlashTrigger();
         }}
         onMouseUp={() => {
           rememberSelection();
           updateMentionTrigger();
+          updateSlashTrigger();
         }}
         onClick={(e) => {
           const target = e.target as HTMLElement;
@@ -647,6 +755,9 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
             ensureCaretInTextNode(rootRef.current);
           }
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (slashTriggerRangeRef.current && onSlashKeyDown?.(e)) {
+            return;
+          }
           if (e.key === "Escape" && triggerRangeRef.current) {
             e.preventDefault();
             e.stopPropagation();

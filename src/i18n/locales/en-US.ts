@@ -833,6 +833,12 @@ const enUS: Resource = {
     streamDocWriting: "Writing…",
     streamDocWritten: "Written",
     streamDocReplaced: "{{count}} replacement(s)",
+    findReplaceRunning: "Finding & replacing…",
+    findReplaceDone: "Find & replace",
+    findReplacePreview: "Preview",
+    findReplaceMatches: "{{count}} match(es)",
+    findReplaceRules: "{{count}} rule(s)",
+    findReplaceMore: "and {{count}} more replacement(s)",
     deleteDocDeleted: "Deleted",
     deleteDocDeleting: "Deleting…",
     deleteDocFailed: "Delete failed",
@@ -1551,6 +1557,29 @@ const enUS: Resource = {
     privacy:
       "Usage stays in local SQLite (token_usage_events). Nothing is uploaded; content is not stored here.",
     loadError: "Failed to load usage data",
+  },
+  slash: {
+    menuLabel: "Slash commands",
+    goalLabel: "/goal",
+    goalUsage: "/goal [count] <objective>",
+    goalDesc:
+      "Autonomous goal-driven iteration: loops indefinitely until achieved, or up to a custom iteration count",
+    goalBarLabel: "Goal iteration settings",
+    goalBarTitle: "Goal Mode",
+    goalInfinite: "Infinite",
+    goalInfiniteHint: "Iterate indefinitely until goal is completed or stopped",
+    goalMaxLabel: "Max",
+    goalUnit: "runs",
+    goalCustomHint: "Enter max iterations (leave empty for infinite)",
+    goalExit: "Exit Goal mode",
+    goalInvalidCount: "Iteration count must be a positive integer (>= 1)",
+    goalEmptyBody: "Please enter an objective after /goal",
+  },
+  goal: {
+    tag: "GOAL",
+    iterationInfinite: "Iteration {{n}} · ∞",
+    iterationCapped: "Iteration {{n}} / {{max}}",
+    completedTitle: "Goal Completed",
   },
 };
 

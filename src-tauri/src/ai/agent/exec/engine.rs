@@ -199,6 +199,7 @@ impl QueryEngine for ProviderQueryEngine {
                 mut chat,
                 source: _,
                 max_turns,
+                unlimited_turns,
                 max_retries,
                 initial_attachments,
                 tool_anchor,
@@ -269,7 +270,7 @@ impl QueryEngine for ProviderQueryEngine {
                 premature_todo_stop = false;
 
                 turn_count += 1;
-                if turn_count > turn_limit {
+                if !unlimited_turns && turn_count > turn_limit {
                     return Ok(QueryResult {
                         final_text: Some(turn_limit_notice(turn_limit, final_text.as_deref())),
                         thinking_content: final_thinking,
@@ -330,6 +331,21 @@ impl QueryEngine for ProviderQueryEngine {
                                 && crate::error::error_is_rate_limited(&e)
                             {
                                 retry_attempt += 1;
+                                if crate::ai::providers::normalize_sdk(&chat.provider.sdk)
+                                    == crate::ai::providers::VERTEX_SDK
+                                {
+                                    if let Some(next) =
+                                        crate::ai::providers::rotate_vertex_endpoint(
+                                            &chat.provider.endpoint,
+                                        )
+                                    {
+                                        eprintln!(
+                                            "[agent-loop] turn {turn_count} rotating Vertex endpoint for retry {retry_attempt}/{retry_limit}: {} -> {next}",
+                                            chat.provider.endpoint
+                                        );
+                                        chat.provider.endpoint = next;
+                                    }
+                                }
                                 let delay = rate_limit_retry_delay(retry_attempt);
                                 eprintln!(
                                     "[agent-loop] turn {turn_count} hit 429/rate-limit, retrying {retry_attempt}/{retry_limit} in {}ms: {e}",
@@ -435,7 +451,7 @@ impl QueryEngine for ProviderQueryEngine {
 
                 if tool_uses.is_empty() {
                     if tools.incomplete_todo_nudge(context.as_ref()).is_some() {
-                        if todo_nudges < MAX_TODO_NUDGES {
+                        if unlimited_turns || todo_nudges < MAX_TODO_NUDGES {
                             todo_nudges += 1;
                             premature_todo_stop = true;
                             // Discard the premature summary — work continues.

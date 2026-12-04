@@ -66,6 +66,7 @@ export {
   type MentionEditorHandle,
   type MentionEditorProps,
   type MentionTriggerAnchor,
+  type SlashTriggerAnchor,
 } from "./MentionEditor";
 export {
   ComposerEditor,

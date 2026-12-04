@@ -23,6 +23,66 @@ const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platfo
 const ASSERTION_TTL_SECS: i64 = 3600;
 const TOKEN_REFRESH_SKEW_SECS: i64 = 60;
 
+/// Multi-region / global Vertex locations that serve the newest Gemini models.
+/// Retries cycle through these in order so rate-limits or transient regional
+/// outages fail over to another endpoint.
+const VERTEX_RETRY_LOCATIONS: [&str; 3] = ["global", "us", "eu"];
+
+fn is_vertex_googleapis_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "aiplatform.googleapis.com"
+        || h == "aiplatform.us.rep.googleapis.com"
+        || h == "aiplatform.eu.rep.googleapis.com"
+        || h.ends_with("-aiplatform.googleapis.com")
+}
+
+fn vertex_host_for_location(location: &str) -> String {
+    match location.to_ascii_lowercase().as_str() {
+        "global" => "aiplatform.googleapis.com".to_string(),
+        "us" => "aiplatform.us.rep.googleapis.com".to_string(),
+        "eu" => "aiplatform.eu.rep.googleapis.com".to_string(),
+        other => format!("{other}-aiplatform.googleapis.com"),
+    }
+}
+
+/// Rotate a standard Google Vertex AI endpoint URL to the next regional
+/// endpoint in [`VERTEX_RETRY_LOCATIONS`] (`global -> us -> eu -> global`).
+///
+/// Any single-region Vertex endpoint (e.g. `us-central1`) rotates to `global`
+/// first, then continues through `us -> eu -> global`. Custom proxy URLs or
+/// non-Vertex URLs return `None` and are left untouched.
+pub(crate) fn rotate_vertex_endpoint(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let slash_pos = rest.find('/')?;
+    let host = &rest[..slash_pos];
+    let path = &rest[slash_pos..];
+    if !is_vertex_googleapis_host(host) {
+        return None;
+    }
+
+    const LOC_MARKER: &str = "/locations/";
+    let loc_idx = path.find(LOC_MARKER)?;
+    let prefix = &path[..loc_idx];
+    let after_marker = &path[loc_idx + LOC_MARKER.len()..];
+    let next_slash = after_marker.find('/')?;
+    let current_loc = &after_marker[..next_slash];
+    let suffix = &after_marker[next_slash..];
+
+    let next_loc = match VERTEX_RETRY_LOCATIONS
+        .iter()
+        .position(|loc| loc.eq_ignore_ascii_case(current_loc))
+    {
+        Some(idx) => VERTEX_RETRY_LOCATIONS[(idx + 1) % VERTEX_RETRY_LOCATIONS.len()],
+        None => VERTEX_RETRY_LOCATIONS[0],
+    };
+
+    let next_host = vertex_host_for_location(next_loc);
+    Some(format!(
+        "{scheme}://{next_host}{prefix}{LOC_MARKER}{next_loc}{suffix}"
+    ))
+}
+
 pub struct VertexProvider;
 
 impl VertexProvider {
@@ -541,5 +601,29 @@ mod tests {
             .unwrap();
         assert_eq!(third, first);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rotate_vertex_endpoint_cycles_global_us_eu() {
+        let global = "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google/models/{model}:generateContent";
+        let us = "https://aiplatform.us.rep.googleapis.com/v1/projects/my-proj/locations/us/publishers/google/models/{model}:generateContent";
+        let eu = "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-proj/locations/eu/publishers/google/models/{model}:generateContent";
+
+        assert_eq!(rotate_vertex_endpoint(global).as_deref(), Some(us));
+        assert_eq!(rotate_vertex_endpoint(us).as_deref(), Some(eu));
+        assert_eq!(rotate_vertex_endpoint(eu).as_deref(), Some(global));
+    }
+
+    #[test]
+    fn rotate_vertex_endpoint_moves_single_region_to_global_and_ignores_proxies() {
+        let regional = "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/{model}:generateContent";
+        let global = "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google/models/{model}:generateContent";
+        assert_eq!(rotate_vertex_endpoint(regional).as_deref(), Some(global));
+
+        let custom_proxy = "https://my-proxy.example.com/v1/projects/p/locations/us/publishers/google/models/{model}:generateContent";
+        assert_eq!(rotate_vertex_endpoint(custom_proxy), None);
+
+        let studio = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent";
+        assert_eq!(rotate_vertex_endpoint(studio), None);
     }
 }
