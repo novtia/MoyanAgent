@@ -655,8 +655,10 @@ export const api = {
     providerId: string;
     modelId: string;
     clientToken: string;
+    skipAutoChunk?: boolean;
   }) => invoke<void>("start_reader_rewrite", { args }),
-  cancelReaderRewrite: () => invoke<void>("cancel_reader_rewrite"),
+  cancelReaderRewrite: (clientToken?: string) =>
+    invoke<void>("cancel_reader_rewrite", { clientToken: clientToken ?? null }),
 };
 
 export function srcOf(absPath: string | null | undefined): string {

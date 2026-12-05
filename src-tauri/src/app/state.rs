@@ -15,8 +15,8 @@ pub struct AppState {
     pub pool: DbPool,
     /// Per-session abort controllers for in-flight `generate_image` runs.
     pub(crate) generation_abort: Mutex<HashMap<String, AbortHandle>>,
-    /// The one in-flight reader rewrite. `Some` means a run is active.
-    pub(crate) rewrite_abort: Mutex<Option<AbortHandle>>,
+    /// Per-token abort controllers for in-flight reader rewrite runs.
+    pub(crate) rewrite_aborts: Mutex<HashMap<String, AbortHandle>>,
     /// llama-server process spawned from settings. Dropped with the app.
     pub(crate) local_llama: LocalLlamaProcess,
 

@@ -344,6 +344,8 @@ export interface RewriteSettings {
   expand_max_tokens: number;
   repeat_penalty: number;
   chunk_chars: number;
+  /** Maximum concurrent rewrite requests (1..=16). */
+  concurrency?: number;
   /** When false, the whole passage is sent in one request. */
   auto_chunk: boolean;
   /** Score every sentence with jevnovel and append `【0.04】` before rewriting. */

@@ -2,11 +2,14 @@
 //! cut near the configured length on paragraph and sentence boundaries and
 //! sent serially. When it is off, the whole passage goes out in one request.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 use tauri::{AppHandle, Emitter, State};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::ai::agent::core::context::{AbortHandle, AbortSignal};
 use crate::ai::chat::{ChatRequest, StreamDelta, TextDeltaCallback};
@@ -73,6 +76,9 @@ pub struct ReaderRewriteArgs {
     pub provider_id: String,
     pub model_id: String,
     pub client_token: String,
+    /// When true, send `text` as a single chunk without backend re-splitting.
+    #[serde(default)]
+    pub skip_auto_chunk: bool,
 }
 
 #[derive(Serialize)]
@@ -99,13 +105,14 @@ enum Step {
 }
 
 struct ClearRewriteAbort<'a> {
-    slot: &'a Mutex<Option<AbortHandle>>,
+    aborts: &'a Mutex<HashMap<String, AbortHandle>>,
+    token: String,
 }
 
 impl Drop for ClearRewriteAbort<'_> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.aborts.lock() {
+            guard.remove(&self.token);
         }
     }
 }
@@ -123,7 +130,8 @@ pub async fn start_reader_rewrite(
     }
     let rewrite_cfg = load_rewrite_settings(&state)?;
     let (provider, model_id, context_window) = load_rewrite_target(&state, &args)?;
-    let chunks = if rewrite_cfg.auto_chunk {
+    let use_auto_chunk = !args.skip_auto_chunk && rewrite_cfg.auto_chunk;
+    let chunks = if use_auto_chunk {
         let chunks = merge_short_chunks(
             split_chunks(&text, rewrite_cfg.chunk_chars as usize),
             MIN_INPUT_CHARS,
@@ -137,17 +145,15 @@ pub async fn start_reader_rewrite(
     };
     let (signal, handle) = AbortSignal::new();
     {
-        let mut slot = state
-            .rewrite_abort
+        let mut aborts = state
+            .rewrite_aborts
             .lock()
             .map_err(|_| AppError::Other("改文锁不可用".into()))?;
-        if slot.is_some() {
-            return Err(AppError::Other("改文正在进行".into()));
-        }
-        *slot = Some(handle);
+        aborts.insert(args.client_token.clone(), handle);
     }
     let _clear = ClearRewriteAbort {
-        slot: &state.rewrite_abort,
+        aborts: &state.rewrite_aborts,
+        token: args.client_token.clone(),
     };
 
     // rewrite3 wants a jevnovel score after every sentence. Score the whole
@@ -164,8 +170,159 @@ pub async fn start_reader_rewrite(
         None
     };
 
-    let factory = ProviderFactory::default();
     let total = chunks.len();
+    let concurrency = (rewrite_cfg.concurrency.clamp(1, 16)) as usize;
+
+    // Concurrent multi-chunk execution when a single request contains multiple chunks
+    // and concurrency > 1. Results are collected in original chunk order.
+    if total > 1 && concurrency > 1 {
+        let sem = Arc::new(Semaphore::new(concurrency));
+        let mut set: JoinSet<AppResult<(usize, Step)>> = JoinSet::new();
+        let completed_count = Arc::new(Mutex::new(0usize));
+
+        for (offset, chunk) in chunks.iter().enumerate() {
+            let sem = sem.clone();
+            let provider = provider.clone();
+            let model_id = model_id.clone();
+            let rewrite_cfg = rewrite_cfg.clone();
+            let signal = signal.clone();
+            let app = app.clone();
+            let path = args.path.clone();
+            let token = args.client_token.clone();
+            let carried_init = scored_chunks
+                .as_ref()
+                .and_then(|scored| scored.get(offset))
+                .unwrap_or(chunk)
+                .clone();
+            let completed_count = completed_count.clone();
+
+            set.spawn(async move {
+                let _permit = tokio::select! {
+                    _ = signal.wait_aborted() => return Ok((offset, Step::Cancelled)),
+                    permit = sem.acquire_owned() => permit.map_err(|_| AppError::Other("并发信号量不可用".into()))?,
+                };
+                if signal.aborted() {
+                    return Ok((offset, Step::Cancelled));
+                }
+                let factory = ProviderFactory::default();
+                let think_gap = Arc::new(Mutex::new(ThinkGap {
+                    prior: false,
+                    stage: false,
+                }));
+                let dummy_args = ReaderRewriteArgs {
+                    path: path.clone(),
+                    text: String::new(),
+                    mode: String::new(),
+                    provider_id: String::new(),
+                    model_id: model_id.clone(),
+                    client_token: token.clone(),
+                    skip_auto_chunk: true,
+                };
+                let mut carried = carried_init;
+                for &stage in stages(mode) {
+                    if signal.aborted() {
+                        return Ok((offset, Step::Cancelled));
+                    }
+                    match complete_stage(
+                        &factory,
+                        &provider,
+                        true,
+                        &model_id,
+                        context_window,
+                        stage,
+                        &rewrite_cfg,
+                        &carried,
+                        &signal,
+                        false,
+                        &app,
+                        &dummy_args,
+                        &think_gap,
+                    )
+                    .await?
+                    {
+                        Step::Cancelled => return Ok((offset, Step::Cancelled)),
+                        Step::Text(next) => {
+                            let next = next.trim().to_string();
+                            if next.is_empty() {
+                                return Err(AppError::Other(format!(
+                                    "第 {} 段没有返回正文",
+                                    offset + 1
+                                )));
+                            }
+                            carried = next;
+                        }
+                    }
+                }
+                let done_now = {
+                    let mut c = completed_count.lock().unwrap_or_else(|e| e.into_inner());
+                    *c += 1;
+                    *c
+                };
+                emit(
+                    &app,
+                    RewriteProgress {
+                        path: &path,
+                        client_token: &token,
+                        kind: "stage",
+                        stage: Some(stages(mode).last().copied().unwrap_or(Stage::Rewrite).as_str()),
+                        index: Some(done_now),
+                        total: Some(total),
+                        text: None,
+                        message: None,
+                    },
+                );
+                Ok((offset, Step::Text(carried)))
+            });
+        }
+
+        let mut results: Vec<Option<String>> = vec![None; total];
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok((offset, Step::Text(text)))) => {
+                    results[offset] = Some(text);
+                }
+                Ok(Ok((_, Step::Cancelled))) => {
+                    set.abort_all();
+                    emit_cancelled(&app, &args);
+                    return Ok(());
+                }
+                Ok(Err(err)) => {
+                    set.abort_all();
+                    let msg = err.to_string();
+                    emit_error(&app, &args, &msg);
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    set.abort_all();
+                    let msg = format!("改文并发任务异常：{join_err}");
+                    emit_error(&app, &args, &msg);
+                    return Err(AppError::Other(msg));
+                }
+            }
+        }
+
+        let visible = results
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        emit(
+            &app,
+            RewriteProgress {
+                path: &args.path,
+                client_token: &args.client_token,
+                kind: "done",
+                stage: None,
+                index: Some(total),
+                total: Some(total),
+                text: Some(visible),
+                message: None,
+            },
+        );
+        return Ok(());
+    }
+
+    let factory = ProviderFactory::default();
     let mut visible = String::new();
     let think_gap = Arc::new(Mutex::new(ThinkGap {
         prior: false,
@@ -221,7 +378,7 @@ pub async fn start_reader_rewrite(
             match complete_stage(
                 &factory,
                 &provider,
-                rewrite_cfg.auto_chunk,
+                use_auto_chunk || args.skip_auto_chunk,
                 &model_id,
                 context_window,
                 stage,
@@ -275,13 +432,22 @@ pub async fn start_reader_rewrite(
 }
 
 #[tauri::command]
-pub fn cancel_reader_rewrite(state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
-    let slot = state
-        .rewrite_abort
+pub fn cancel_reader_rewrite(
+    state: State<'_, Arc<AppState>>,
+    client_token: Option<String>,
+) -> Result<(), AppError> {
+    let aborts = state
+        .rewrite_aborts
         .lock()
         .map_err(|_| AppError::Other("改文锁不可用".into()))?;
-    if let Some(handle) = slot.as_ref() {
-        handle.abort();
+    if let Some(token) = client_token {
+        if let Some(handle) = aborts.get(&token) {
+            handle.abort();
+        }
+    } else {
+        for handle in aborts.values() {
+            handle.abort();
+        }
     }
     Ok(())
 }

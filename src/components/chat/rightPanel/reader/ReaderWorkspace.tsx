@@ -14,15 +14,20 @@ import {
   syncPendingDiffsForPath,
   useReader,
 } from "../../../../store/reader";
+import { useReaderChunks } from "../../../../store/readerChunks";
 import { useReaderFind } from "../../../../store/readerFind";
 import { useSession } from "../../../../store/session";
 import {
   ensureRewriteEvents,
   rewriteModelKey,
   rewriteModelOptions,
+  sessionHasActiveWork,
   useReaderRewrite,
+  type EnqueueRewriteInput,
+  type RewriteItem,
   type RewriteMode,
 } from "../../../../store/readerRewrite";
+import { buildChunksFromRanges, splitDocumentLines } from "../../../../utils/readerChunks";
 import { useSettings } from "../../../../store/settings";
 import { usePanelTab } from "../context/PanelTabContext";
 import { DEFAULT_RATIO } from "./constants";
@@ -258,16 +263,33 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
   const settings = useSettings((s) => s.settings);
   const updateSettings = useSettings((s) => s.update);
   const autoChunk = settings?.rewrite?.auto_chunk ?? true;
+  const chunkChars = settings?.rewrite?.chunk_chars ?? DEFAULT_REWRITE_SETTINGS.chunk_chars;
+  const concurrency = settings?.rewrite?.concurrency ?? DEFAULT_REWRITE_SETTINGS.concurrency ?? 3;
   const rewriteMode = useReaderRewrite((s) => s.mode);
   const setRewriteMode = useReaderRewrite((s) => s.setMode);
   const storedModelKey = useReaderRewrite((s) => s.modelKey);
   const setRewriteModelKey = useReaderRewrite((s) => s.setModelKey);
-  const beginRewrite = useReaderRewrite((s) => s.begin);
-  const failRewrite = useReaderRewrite((s) => s.fail);
+  const enqueueSingle = useReaderRewrite((s) => s.enqueueSingle);
+  const replaceWithBatch = useReaderRewrite((s) => s.replaceWithBatch);
+  const retryRewriteItem = useReaderRewrite((s) => s.retryItem);
+  const cancelRewriteItem = useReaderRewrite((s) => s.cancelItem);
+  const cancelAllRewrite = useReaderRewrite((s) => s.cancelAll);
+  const selectRewriteItem = useReaderRewrite((s) => s.selectItem);
+  const updateRewriteItemText = useReaderRewrite((s) => s.updateItemText);
+  const markRewriteApplied = useReaderRewrite((s) => s.markApplied);
+  const pumpRewrite = useReaderRewrite((s) => s.pump);
   const setRewriteView = useReaderRewrite((s) => s.setView);
-  const rewriteRun = useReaderRewrite((s) =>
+  const rewriteSession = useReaderRewrite((s) =>
     path ? s.byPath[normalizeReaderPath(path)] : undefined,
   );
+  const ensureChunkSnapshot = useReaderChunks((s) => s.ensureSnapshot);
+  const clearChunkSnapshot = useReaderChunks((s) => s.clearSnapshot);
+  const adjustChunkRange = useReaderChunks((s) => s.adjustChunk);
+  const adjustChunksBatch = useReaderChunks((s) => s.adjustChunksBatch);
+  const selectedChunkIds = useReaderChunks((s) =>
+    path ? s.selectedByPath[normalizeReaderPath(path)] : undefined,
+  );
+  const selectedChunkCount = chunked ? (selectedChunkIds?.length ?? 0) : 0;
 
   useEffect(() => {
     ensureRewriteEvents();
@@ -295,23 +317,38 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
   const selectedRewriteModel =
     rewriteModels.find((model) => model.key === storedModelKey) ?? rewriteModels[0];
   const showFindPane = rightView === "search" && isActive;
-  const rewriteVisible =
-    !!rewriteRun &&
-    rewriteRun.view === "rewrite" &&
-    (rewriteRun.running || rewriteRun.text.length > 0 || !!rewriteRun.error);
+  const rewriteRunning = sessionHasActiveWork(rewriteSession);
+  const rewriteHasSession = !!rewriteSession && rewriteSession.items.length > 0;
+  const rewriteVisible = rewriteHasSession && rewriteSession.view === "rewrite";
   const showRewritePane = hasFile && !isMedia && rewriteVisible && !showFindPane;
 
-  const startRewrite = useCallback(
-    async (
-      mode: RewriteMode,
-      source: string,
-      span?: { startLine?: number; endLine?: number },
-    ) => {
+  const rewriteActiveSummary = useMemo(() => {
+    if (!rewriteSession || !rewriteRunning) return undefined;
+    const total = rewriteSession.items.length;
+    if (total <= 1) return undefined;
+    const done = rewriteSession.items.filter((it) => it.status === "done").length;
+    return `${done}/${total}`;
+  }, [rewriteSession, rewriteRunning]);
+
+  const onChangeConcurrency = useCallback(
+    (next: number) => {
+      const clamped = Math.max(1, Math.min(16, Math.round(next)));
+      void updateSettings({
+        rewrite: {
+          ...DEFAULT_REWRITE_SETTINGS,
+          ...settings?.rewrite,
+          concurrency: clamped,
+        },
+      }).then(() => {
+        if (path) pumpRewrite(path);
+      });
+    },
+    [updateSettings, settings?.rewrite, path, pumpRewrite],
+  );
+
+  const startSelectionRewrite = useCallback(
+    (mode: RewriteMode, source: string) => {
       if (!path) return;
-      if (rewriteRun?.running) {
-        toast.warning(t("reader.rewriteBusy"));
-        return;
-      }
       if (!selectedRewriteModel) {
         toast.warning(t("reader.noRewriteModel"));
         return;
@@ -321,88 +358,327 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
         toast.warning(t("reader.rewriteEmptySource"));
         return;
       }
-      if (rewriteRun?.text) {
-        const ok = await dialog.confirm(t("reader.rewriteConfirm"));
-        if (!ok) return;
-      }
       setRewriteMode(mode);
-      const token = beginRewrite(path, mode, {
+      enqueueSingle(path, {
+        label: t("reader.rewriteSelectionLabel"),
+        shortLabel: t("reader.rewriteSelectionShort"),
+        mode,
         sourceText: source,
-        startLine: span?.startLine,
-        endLine: span?.endLine,
+        skipAutoChunk: !autoChunk,
+        providerId: selectedRewriteModel.providerId,
+        modelId: selectedRewriteModel.modelId,
       });
-      try {
-        await api.startReaderRewrite({
-          path,
-          text,
-          mode,
-          providerId: selectedRewriteModel.providerId,
-          modelId: selectedRewriteModel.modelId,
-          clientToken: token,
-        });
-      } catch (err) {
-        failRewrite(path, token, String(err));
-      }
     },
-    [
-      path,
-      rewriteRun?.running,
-      rewriteRun?.text,
-      selectedRewriteModel,
-      setRewriteMode,
-      beginRewrite,
-      failRewrite,
-      t,
-    ],
+    [path, selectedRewriteModel, setRewriteMode, enqueueSingle, autoChunk, t],
   );
 
   const onRewriteChunk = useCallback(
     (mode: RewriteMode, target: ChunkRewriteTarget) => {
-      void startRewrite(mode, target.text, {
+      if (!path) return;
+      if (!selectedRewriteModel) {
+        toast.warning(t("reader.noRewriteModel"));
+        return;
+      }
+      if (!target.text.trim()) {
+        toast.warning(t("reader.rewriteEmptySource"));
+        return;
+      }
+      const pFrom = target.startLine + 1;
+      const pTo = target.endLine + 1;
+      const rangeText = pFrom === pTo ? `P${pFrom}` : `P${pFrom}–P${pTo}`;
+      setRewriteMode(mode);
+      enqueueSingle(path, {
+        chunkId: target.id,
+        chunkIndex: target.index,
+        label: t("reader.rewriteChunkLabel", { index: target.index + 1, range: rangeText }),
+        shortLabel: t("reader.rewriteChunkShort", { index: target.index + 1 }),
+        mode,
+        sourceText: target.text,
         startLine: target.startLine,
         endLine: target.endLine,
+        skipAutoChunk: true,
+        providerId: selectedRewriteModel.providerId,
+        modelId: selectedRewriteModel.modelId,
       });
     },
-    [startRewrite],
+    [path, selectedRewriteModel, setRewriteMode, enqueueSingle, t],
   );
 
-  const applyRewriteToOriginal = useCallback(async () => {
-    if (!tab || !path || !rewriteRun || rewriteRun.running) return;
-    const rewritten = rewriteRun.text.trim();
-    if (!rewritten) return;
+  const onRewriteFullText = useCallback(async () => {
+    if (!path || !tab) return;
+    if (rewriteRunning) {
+      cancelAllRewrite(path);
+      return;
+    }
+    if (!selectedRewriteModel) {
+      toast.warning(t("reader.noRewriteModel"));
+      return;
+    }
+    if (!tab.text.trim()) {
+      toast.warning(t("reader.rewriteEmptySource"));
+      return;
+    }
+    if (rewriteSession && rewriteSession.items.some((it) => it.text.trim())) {
+      const ok = await dialog.confirm(t("reader.rewriteConfirm"));
+      if (!ok) return;
+    }
 
-    const eol = tab.text.includes("\r\n") ? "\r\n" : "\n";
-    const lines = tab.text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
-    const span = rewriteRun.sourceSpan;
-    const rewrittenLines = rewritten.split(/\r?\n/);
+    if (autoChunk || chunked) {
+      // Slice once (or reuse the already-frozen snapshot) so left & right groups stay 1:1 isolated.
+      const snapshot = ensureChunkSnapshot(path, tab.text, chunkChars);
+      if (!chunked) {
+        setPreview(false);
+        setChunked(true);
+      }
+      const { lines } = splitDocumentLines(tab.text);
+      const chunks = buildChunksFromRanges(lines, snapshot.ranges);
+      const selectedSet =
+        selectedChunkCount > 0 && selectedChunkIds ? new Set(selectedChunkIds) : null;
+      const inputs: EnqueueRewriteInput[] = [];
+      for (const c of chunks) {
+        if (!c.text.trim()) continue;
+        const rangeObj = snapshot.ranges[c.index];
+        if (selectedSet && (!rangeObj || !selectedSet.has(rangeObj.id))) continue;
+        const pFrom = c.startLine + 1;
+        const pTo = c.endLine + 1;
+        const rangeText = pFrom === pTo ? `P${pFrom}` : `P${pFrom}–P${pTo}`;
+        inputs.push({
+          chunkId: rangeObj?.id,
+          chunkIndex: c.index,
+          label: t("reader.rewriteChunkLabel", { index: c.index + 1, range: rangeText }),
+          shortLabel: t("reader.rewriteChunkShort", { index: c.index + 1 }),
+          mode: rewriteMode,
+          sourceText: c.text,
+          startLine: c.startLine,
+          endLine: c.endLine,
+          skipAutoChunk: true,
+          providerId: selectedRewriteModel.providerId,
+          modelId: selectedRewriteModel.modelId,
+        });
+      }
+      if (inputs.length === 0) {
+        toast.warning(t("reader.rewriteEmptySource"));
+        return;
+      }
+      replaceWithBatch(path, rewriteMode, inputs);
+    } else {
+      replaceWithBatch(path, rewriteMode, [
+        {
+          label: t("reader.rewriteFullLabel"),
+          shortLabel: t("reader.rewriteFullShort"),
+          mode: rewriteMode,
+          sourceText: tab.text,
+          skipAutoChunk: true,
+          providerId: selectedRewriteModel.providerId,
+          modelId: selectedRewriteModel.modelId,
+        },
+      ]);
+    }
+  }, [
+    path,
+    tab,
+    rewriteRunning,
+    cancelAllRewrite,
+    selectedRewriteModel,
+    rewriteSession,
+    autoChunk,
+    chunked,
+    selectedChunkCount,
+    selectedChunkIds,
+    ensureChunkSnapshot,
+    chunkChars,
+    setPreview,
+    setChunked,
+    rewriteMode,
+    replaceWithBatch,
+    t,
+  ]);
 
-    let beforeSnippet = tab.text;
-    let textAfter = rewrittenLines.join(eol);
-    let paragraphNumber: number | undefined;
+  const applyRewriteItem = useCallback(
+    async (item: RewriteItem) => {
+      if (!tab || !path || item.status === "running" || item.status === "queued") return;
+      const rewritten = item.text.trim();
+      if (!rewritten) return;
 
-    if (
-      span?.startLine != null &&
-      span?.endLine != null &&
-      span.startLine >= 0 &&
-      span.endLine < lines.length &&
-      span.startLine <= span.endLine
-    ) {
-      beforeSnippet = lines.slice(span.startLine, span.endLine + 1).join("\n");
-      const nextLines = lines.slice();
-      nextLines.splice(span.startLine, span.endLine - span.startLine + 1, ...rewrittenLines);
-      textAfter = nextLines.join(eol);
-      paragraphNumber = span.startLine + 1;
-    } else if (span?.sourceText) {
-      const idx = tab.text.indexOf(span.sourceText);
-      if (idx >= 0) {
-        beforeSnippet = span.sourceText;
-        textAfter =
-          tab.text.slice(0, idx) + rewritten + tab.text.slice(idx + span.sourceText.length);
-        paragraphNumber = tab.text.slice(0, idx).split("\n").length;
+      const { lines, eol } = splitDocumentLines(tab.text);
+      const rewrittenLines = rewritten.split(/\r?\n/);
+
+      // Resolve live range from the frozen chunk snapshot first so prior edits/applies
+      // never cause stale line numbers or dynamic re-slicing.
+      const snap = useReaderChunks.getState().byPath[normalizeReaderPath(path)];
+      let resolvedChunkIdx = -1;
+      let startLine = item.startLine;
+      let endLine = item.endLine;
+      if (snap && item.chunkId) {
+        const idx = snap.ranges.findIndex((r) => r.id === item.chunkId);
+        if (idx >= 0) {
+          resolvedChunkIdx = idx;
+          startLine = snap.ranges[idx].startLine;
+          endLine = snap.ranges[idx].endLine;
+        }
+      }
+
+      let beforeSnippet = tab.text;
+      let textAfter = rewrittenLines.join(eol);
+      let paragraphNumber: number | undefined;
+      let nextLineCount = rewrittenLines.length;
+      let lineDelta = 0;
+
+      if (
+        startLine != null &&
+        endLine != null &&
+        startLine >= 0 &&
+        endLine < lines.length &&
+        startLine <= endLine
+      ) {
+        beforeSnippet = lines.slice(startLine, endLine + 1).join("\n");
+        const nextLines = lines.slice();
+        nextLines.splice(startLine, endLine - startLine + 1, ...rewrittenLines);
+        textAfter = nextLines.join(eol);
+        paragraphNumber = startLine + 1;
+        nextLineCount = nextLines.length;
+        lineDelta = rewrittenLines.length - (endLine - startLine + 1);
+      } else if (item.sourceText) {
+        const idx = tab.text.indexOf(item.sourceText);
+        if (idx >= 0) {
+          beforeSnippet = item.sourceText;
+          textAfter =
+            tab.text.slice(0, idx) + rewritten + tab.text.slice(idx + item.sourceText.length);
+          paragraphNumber = tab.text.slice(0, idx).split("\n").length;
+          nextLineCount = splitDocumentLines(textAfter).lines.length;
+        }
+      }
+
+      if (textAfter === tab.text) {
+        markRewriteApplied(path, [item.id]);
+        toast.info(t("reader.rewriteNoChange"));
+        return;
+      }
+
+      if (activeId) {
+        try {
+          await api.writeProjectFile(activeId, path, textAfter, tab.encoding, tab.hadBom);
+        } catch (err) {
+          toast.error(t("reader.saveFailed"), { description: String(err) });
+          return;
+        }
+      }
+
+      // Update frozen chunk range BEFORE appending diff so boundaries stay locked.
+      if (resolvedChunkIdx >= 0) {
+        adjustChunkRange(path, resolvedChunkIdx, lineDelta, nextLineCount);
+      }
+
+      useReader.getState().appendPendingDiff(path, {
+        id: `local-rewrite-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        before: beforeSnippet,
+        after: rewritten,
+        paragraphNumber,
+        textBefore: tab.text,
+        textAfter,
+      });
+      markRewriteApplied(path, [item.id]);
+      toast.success(t("reader.rewriteApplied"));
+    },
+    [tab, path, activeId, adjustChunkRange, markRewriteApplied, t],
+  );
+
+  const applyAllCompleted = useCallback(async () => {
+    if (!tab || !path || !rewriteSession) return;
+    const candidates = rewriteSession.items.filter(
+      (it) => it.status === "done" && !it.applied && it.text.trim().length > 0,
+    );
+    if (candidates.length === 0) return;
+    if (candidates.length === 1) {
+      await applyRewriteItem(candidates[0]);
+      return;
+    }
+
+    const snap = useReaderChunks.getState().byPath[normalizeReaderPath(path)];
+    const { lines, eol } = splitDocumentLines(tab.text);
+
+    // Resolve each candidate's live line span and sort descending so bottom-up splicing
+    // never shifts earlier line indices.
+    const resolved: Array<{
+      item: RewriteItem;
+      chunkIndex: number;
+      startLine: number;
+      endLine: number;
+      rewritten: string;
+      rewrittenLines: string[];
+    }> = [];
+
+    for (const item of candidates) {
+      let chunkIndex = -1;
+      let startLine = item.startLine;
+      let endLine = item.endLine;
+      if (snap && item.chunkId) {
+        const idx = snap.ranges.findIndex((r) => r.id === item.chunkId);
+        if (idx >= 0) {
+          chunkIndex = idx;
+          startLine = snap.ranges[idx].startLine;
+          endLine = snap.ranges[idx].endLine;
+        }
+      }
+      if (
+        startLine != null &&
+        endLine != null &&
+        startLine >= 0 &&
+        endLine < lines.length &&
+        startLine <= endLine
+      ) {
+        const rewritten = item.text.trim();
+        resolved.push({
+          item,
+          chunkIndex,
+          startLine,
+          endLine,
+          rewritten,
+          rewrittenLines: rewritten.split(/\r?\n/),
+        });
       }
     }
 
+    if (resolved.length === 0) {
+      await applyRewriteItem(candidates[0]);
+      return;
+    }
+
+    resolved.sort((a, b) => b.startLine - a.startLine);
+
+    const nextLines = lines.slice();
+    const batchDeltas: Array<{ chunkIndex: number; delta: number }> = [];
+    const diffRecords: Array<{
+      before: string;
+      after: string;
+      paragraphNumber: number;
+    }> = [];
+
+    for (const entry of resolved) {
+      const before = nextLines.slice(entry.startLine, entry.endLine + 1).join("\n");
+      const oldLen = entry.endLine - entry.startLine + 1;
+      nextLines.splice(entry.startLine, oldLen, ...entry.rewrittenLines);
+      if (entry.chunkIndex >= 0) {
+        batchDeltas.push({
+          chunkIndex: entry.chunkIndex,
+          delta: entry.rewrittenLines.length - oldLen,
+        });
+      }
+      if (before !== entry.rewritten) {
+        diffRecords.push({
+          before,
+          after: entry.rewritten,
+          paragraphNumber: entry.startLine + 1,
+        });
+      }
+    }
+
+    const textAfter = nextLines.join(eol);
     if (textAfter === tab.text) {
+      markRewriteApplied(
+        path,
+        resolved.map((r) => r.item.id),
+      );
       toast.info(t("reader.rewriteNoChange"));
       return;
     }
@@ -416,30 +692,47 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
       }
     }
 
-    useReader.getState().appendPendingDiff(path, {
-      id: `local-rewrite-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      before: beforeSnippet,
-      after: rewritten,
-      paragraphNumber,
-      textBefore: tab.text,
-      textAfter,
-    });
-    toast.success(t("reader.rewriteApplied"));
-  }, [tab, path, rewriteRun, activeId, t]);
-
-  const onRewriteRun = useCallback(async () => {
-    if (!path) return;
-    if (rewriteRun?.running) {
-      try {
-        await api.cancelReaderRewrite();
-      } catch (err) {
-        toast.error(t("reader.stopRewrite"), { description: String(err) });
-      }
-      return;
+    if (batchDeltas.length > 0) {
+      adjustChunksBatch(path, batchDeltas, nextLines.length);
     }
-    const selected = selectedReaderText(editorRootRef.current, editorViewRef.current);
-    await startRewrite(rewriteMode, selected || tab?.text || "");
-  }, [path, rewriteRun?.running, rewriteMode, startRewrite, tab?.text, t]);
+
+    // Append pendingDiffs in top-to-bottom order so hunk navigation flows naturally.
+    const topDown = diffRecords.slice().reverse();
+    const baseTs = Date.now();
+    for (let i = 0; i < topDown.length; i += 1) {
+      const rec = topDown[i];
+      useReader.getState().appendPendingDiff(path, {
+        id: `local-rewrite-${baseTs}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+        before: rec.before,
+        after: rec.after,
+        paragraphNumber: rec.paragraphNumber,
+        textBefore: tab.text,
+        textAfter,
+      });
+    }
+
+    markRewriteApplied(
+      path,
+      resolved.map((r) => r.item.id),
+    );
+    toast.success(t("reader.rewriteAppliedAll", { count: resolved.length }));
+  }, [
+    tab,
+    path,
+    rewriteSession,
+    applyRewriteItem,
+    activeId,
+    adjustChunksBatch,
+    markRewriteApplied,
+    t,
+  ]);
+
+  const onLocateChunk = useCallback((chunkId: string) => {
+    const root = editorRootRef.current;
+    if (!root) return;
+    const el = root.querySelector<HTMLElement>(`[data-chunk-id="${CSS.escape(chunkId)}"]`);
+    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, []);
 
   const onEditorContextMenu = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -456,24 +749,21 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
         {
           id: "rewrite-selection",
           label: t("reader.rewriteMode"),
-          disabled: !!rewriteRun?.running,
-          onSelect: () => void startRewrite("rewrite", selected),
+          onSelect: () => startSelectionRewrite("rewrite", selected),
         },
         {
           id: "expand-selection",
           label: t("reader.expandMode"),
-          disabled: !!rewriteRun?.running,
-          onSelect: () => void startRewrite("expand", selected),
+          onSelect: () => startSelectionRewrite("expand", selected),
         },
         {
           id: "pipeline-selection",
           label: t("reader.pipelineMode"),
-          disabled: !!rewriteRun?.running,
-          onSelect: () => void startRewrite("pipeline", selected),
+          onSelect: () => startSelectionRewrite("pipeline", selected),
         },
       ]);
     },
-    [isMedia, rewriteRun?.running, startRewrite, t],
+    [isMedia, startSelectionRewrite, t],
   );
 
   const bothPanes = hasFile && (showRewritePane || showTree);
@@ -490,7 +780,7 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
           tab={tab}
           preview={preview}
           chunked={chunked}
-          rewriteRunning={!!rewriteRun?.running}
+          rewriteRunning={rewriteRunning}
           onRewriteChunk={onRewriteChunk}
         />
       ) : (
@@ -505,10 +795,31 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
 
   const rightNode = (
     <div className="reader-split-tree" style={bothPanes ? { flex: "1 1 0" } : undefined}>
-      {showRewritePane && rewriteRun ? (
+      {showRewritePane && rewriteSession && path ? (
         <ReaderRewritePane
-          run={rewriteRun}
-          onApplyToOriginal={() => void applyRewriteToOriginal()}
+          session={rewriteSession}
+          concurrency={concurrency}
+          onChangeConcurrency={onChangeConcurrency}
+          onSelectItem={(itemId) => selectRewriteItem(path, itemId)}
+          onLocateChunk={onLocateChunk}
+          onApplyItem={(item) => void applyRewriteItem(item)}
+          onApplyAll={() => void applyAllCompleted()}
+          onRetryItem={(itemId) =>
+            retryRewriteItem(
+              path,
+              itemId,
+              selectedRewriteModel
+                ? {
+                    providerId: selectedRewriteModel.providerId,
+                    modelId: selectedRewriteModel.modelId,
+                  }
+                : undefined,
+            )
+          }
+          onCancelItem={(itemId) => cancelRewriteItem(path, itemId)}
+          onCancelAll={() => cancelAllRewrite(path)}
+          onUpdateItemText={(itemId, text) => updateRewriteItemText(path, itemId, text)}
+          onClose={() => setRewriteView(path, "files")}
         />
       ) : showFindPane ? (
         <div className="reader-search-pane">
@@ -554,9 +865,19 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
           onPreview={() => setPreview(true)}
           onSource={() => {
             setPreview(false);
+            if (chunked && path) clearChunkSnapshot(path);
             setChunked(false);
           }}
-          onChunked={() => setChunked(!chunked)}
+          onChunked={() => {
+            if (!chunked) {
+              if (path && tab) ensureChunkSnapshot(path, tab.text, chunkChars);
+              setPreview(false);
+              setChunked(true);
+            } else {
+              if (path) clearChunkSnapshot(path);
+              setChunked(false);
+            }
+          }}
           onIndent={onIndent}
           onMore={onMore}
           phoneOpen={phoneOpen}
@@ -576,12 +897,16 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
           }}
           showRewrite={hasFile && !isMedia}
           rewriteMode={rewriteMode}
-          rewriteRunning={!!rewriteRun?.running}
+          rewriteRunning={rewriteRunning}
+          rewriteActiveSummary={rewriteActiveSummary}
+          rewriteHasSession={rewriteHasSession}
+          rewritePaneOpen={showRewritePane}
+          selectedChunkCount={selectedChunkCount}
           rewriteModels={rewriteModels}
           rewriteModelKey={selectedRewriteModel?.key ?? ""}
           canRewrite={!!selectedRewriteModel && !!(tab?.text ?? "").trim()}
           rewriteRunTitle={
-            selectedRewriteModel ? t("reader.regenerate") : t("reader.noRewriteModel")
+            selectedRewriteModel ? t("reader.rewriteFullTextHint") : t("reader.noRewriteModel")
           }
           onRewriteMode={setRewriteMode}
           onRewriteModel={setRewriteModelKey}
@@ -595,7 +920,8 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
               },
             });
           }}
-          onRewriteRun={() => void onRewriteRun()}
+          onRewriteFullText={() => void onRewriteFullText()}
+          onOpenRewritePane={path ? () => setRewriteView(path, "rewrite") : undefined}
         />
         <div ref={containerRef} className="reader-workspace">
           {hasFile ? (

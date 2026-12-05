@@ -188,7 +188,7 @@ pub fn run() {
             app.manage(Arc::new(AppState {
                 pool,
                 generation_abort: Mutex::new(HashMap::new()),
-                rewrite_abort: Mutex::new(None),
+                rewrite_aborts: Mutex::new(HashMap::new()),
                 local_llama: state::LocalLlamaProcess::default(),
                 agent_registry: registry,
                 task_store,

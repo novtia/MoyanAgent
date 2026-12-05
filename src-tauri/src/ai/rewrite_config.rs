@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CHUNK_CHARS: i64 = 700;
+pub const DEFAULT_CONCURRENCY: i64 = 3;
 pub const DEFAULT_EXPAND_MAX_TOKENS: i64 = 1600;
 pub const DEFAULT_TEMPERATURE: f64 = 0.9;
 pub const DEFAULT_TOP_P: f64 = 0.95;
@@ -76,6 +77,10 @@ fn default_chunk_chars() -> i64 {
     DEFAULT_CHUNK_CHARS
 }
 
+fn default_concurrency() -> i64 {
+    DEFAULT_CONCURRENCY
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewriteSettings {
     /// When false, the rewrite request sends only the passage, without the instruction.
@@ -100,6 +105,9 @@ pub struct RewriteSettings {
     pub repeat_penalty: f64,
     #[serde(default = "default_chunk_chars")]
     pub chunk_chars: i64,
+    /// Maximum number of concurrent rewrite requests (1..=16).
+    #[serde(default = "default_concurrency")]
+    pub concurrency: i64,
     /// When true, long text is split locally before each request.
     #[serde(default = "default_true")]
     pub auto_chunk: bool,
@@ -133,6 +141,7 @@ impl Default for RewriteSettings {
             expand_max_tokens: DEFAULT_EXPAND_MAX_TOKENS,
             repeat_penalty: DEFAULT_REPEAT_PENALTY,
             chunk_chars: DEFAULT_CHUNK_CHARS,
+            concurrency: DEFAULT_CONCURRENCY,
             auto_chunk: true,
             jev_enabled: false,
             jev_python: String::new(),
@@ -157,6 +166,7 @@ pub fn normalize_settings(mut cfg: RewriteSettings) -> RewriteSettings {
     cfg.repeat_penalty = cfg.repeat_penalty.clamp(1.0, 2.0);
     // 切分长度不设上限、不设下限（仅保证至少 1，避免除零 / 死循环）。
     cfg.chunk_chars = cfg.chunk_chars.max(1);
+    cfg.concurrency = cfg.concurrency.clamp(1, 16);
     cfg
 }
 

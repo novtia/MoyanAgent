@@ -18,6 +18,7 @@ export const DEFAULT_REWRITE_SETTINGS: RewriteSettings = {
   expand_max_tokens: 1600,
   repeat_penalty: 1.05,
   chunk_chars: 700,
+  concurrency: 3,
   auto_chunk: true,
   jev_enabled: false,
   jev_python: "",
@@ -214,6 +215,14 @@ export function RewriteSection() {
             value={current.chunk_chars}
             step="50"
             onCommit={(value) => commit({ chunk_chars: value })}
+          />
+          <NumberField
+            label={t("settings.rewrite.concurrency")}
+            value={current.concurrency ?? 3}
+            step="1"
+            onCommit={(value) =>
+              commit({ concurrency: Math.max(1, Math.min(16, Math.round(value))) })
+            }
           />
           <NumberField
             label={t("settings.rewrite.expandMaxTokens")}

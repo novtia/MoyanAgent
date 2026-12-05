@@ -47,6 +47,10 @@ export interface ReaderToolbarProps {
   showRewrite: boolean;
   rewriteMode: RewriteMode;
   rewriteRunning: boolean;
+  rewriteActiveSummary?: string;
+  rewriteHasSession?: boolean;
+  rewritePaneOpen?: boolean;
+  selectedChunkCount?: number;
   rewriteModels: { key: string; name: string }[];
   rewriteModelKey: string;
   canRewrite: boolean;
@@ -55,7 +59,8 @@ export interface ReaderToolbarProps {
   onToggleAutoChunk: () => void;
   onRewriteMode: (mode: RewriteMode) => void;
   onRewriteModel: (key: string) => void;
-  onRewriteRun: () => void;
+  onRewriteFullText: () => void;
+  onOpenRewritePane?: () => void;
 }
 
 export function ReaderToolbar({
@@ -89,6 +94,10 @@ export function ReaderToolbar({
   showRewrite,
   rewriteMode,
   rewriteRunning,
+  rewriteActiveSummary,
+  rewriteHasSession,
+  rewritePaneOpen,
+  selectedChunkCount = 0,
   rewriteModels,
   rewriteModelKey,
   canRewrite,
@@ -97,7 +106,8 @@ export function ReaderToolbar({
   onToggleAutoChunk,
   onRewriteMode,
   onRewriteModel,
-  onRewriteRun,
+  onRewriteFullText,
+  onOpenRewritePane,
 }: ReaderToolbarProps) {
   const { t } = useTranslation();
 
@@ -155,13 +165,28 @@ export function ReaderToolbar({
       </button>
       <button
         type="button"
-        className="reader-rewrite-run"
+        className={`reader-rewrite-run${rewriteRunning ? " is-running" : " is-primary"}`}
         title={rewriteRunTitle}
         disabled={!rewriteRunning && !canRewrite}
-        onClick={onRewriteRun}
+        onClick={onRewriteFullText}
       >
-        {rewriteRunning ? t("reader.stopRewrite") : t("reader.regenerate")}
+        {rewriteRunning
+          ? rewriteActiveSummary
+            ? `${t("reader.stopRewrite")} (${rewriteActiveSummary})`
+            : t("reader.stopRewrite")
+          : selectedChunkCount > 0
+            ? t("reader.rewriteSelectedChunks", { count: selectedChunkCount })
+            : t("reader.rewriteFullText")}
       </button>
+      {rewriteHasSession && !rewritePaneOpen && onOpenRewritePane && (
+        <button
+          type="button"
+          className="reader-rewrite-run"
+          onClick={onOpenRewritePane}
+        >
+          {t("reader.openRewritePane")}
+        </button>
+      )}
     </div>
   ) : null;
 

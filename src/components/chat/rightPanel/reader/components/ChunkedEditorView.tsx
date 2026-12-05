@@ -13,8 +13,13 @@ import {
   normalizeReaderPath,
   type ReaderFileTab,
 } from "../../../../../store/reader";
+import { useReaderChunks } from "../../../../../store/readerChunks";
 import { useReaderFind } from "../../../../../store/readerFind";
-import type { RewriteMode } from "../../../../../store/readerRewrite";
+import {
+  useReaderRewrite,
+  type RewriteItemStatus,
+  type RewriteMode,
+} from "../../../../../store/readerRewrite";
 import { useSettings } from "../../../../../store/settings";
 import { findInText, resolveFindScrollIndex, type TextRange } from "../../../../../utils/readerFind";
 import type {
@@ -86,6 +91,8 @@ function clipFindRange(
 }
 
 export interface ChunkRewriteTarget {
+  id: string;
+  index: number;
   text: string;
   startLine: number;
   endLine: number;
@@ -100,6 +107,7 @@ interface ChunkGroupDiffInfo {
 }
 
 interface ChunkGroupItemProps {
+  chunkId: string;
   chunk: ReturnType<typeof buildChunksFromRanges>[number];
   tab: ReaderFileTab;
   scrollEl: HTMLDivElement | null;
@@ -109,9 +117,13 @@ interface ChunkGroupItemProps {
   diffInfo: ChunkGroupDiffInfo | null;
   showBar: boolean;
   hunkTotal: number;
-  rewriteRunning: boolean;
+  selected: boolean;
+  chunkStatus: RewriteItemStatus | null;
+  chunkApplied: boolean;
   hasRewriteHandler: boolean;
+  onToggleSelect: (chunkId: string, chunkIndex: number, shiftKey: boolean) => void;
   onRewriteChunk?: (mode: RewriteMode, target: ChunkRewriteTarget) => void;
+  onInspectChunk?: (chunkId: string) => void;
   onChunkChange: (chunkIndex: number, startLine: number, endLine: number, value: string) => void;
   onFocusChange: (chunkIndex: number, focused: boolean) => void;
   onShowBar: (chunkIdx: number, hunkIdx: number) => void;
@@ -149,6 +161,7 @@ function sameInlineDiff(
 
 const ChunkGroupItem = memo(
   function ChunkGroupItem({
+    chunkId,
     chunk,
     tab,
     scrollEl,
@@ -158,9 +171,13 @@ const ChunkGroupItem = memo(
     diffInfo,
     showBar,
     hunkTotal,
-    rewriteRunning,
+    selected,
+    chunkStatus,
+    chunkApplied,
     hasRewriteHandler,
+    onToggleSelect,
     onRewriteChunk,
+    onInspectChunk,
     onChunkChange,
     onFocusChange,
     onShowBar,
@@ -173,14 +190,32 @@ const ChunkGroupItem = memo(
     const pTo = chunk.endLine + 1;
     const rangeText = pFrom === pTo ? `P${pFrom}` : `P${pFrom}–P${pTo}`;
     const blockIds = diffInfo?.blockIds;
+    const isBusy = chunkStatus === "running" || chunkStatus === "queued";
+
+    const statusBadge =
+      chunkStatus === "running"
+        ? { cls: "is-running", label: t("reader.rewriteStatusRunning") }
+        : chunkStatus === "queued"
+          ? { cls: "is-queued", label: t("reader.rewriteStatusQueued") }
+          : chunkStatus === "error"
+            ? { cls: "is-error", label: t("reader.rewriteStatusError") }
+            : chunkStatus === "done"
+              ? {
+                  cls: chunkApplied ? "is-applied" : "is-done",
+                  label: chunkApplied
+                    ? t("reader.rewriteStatusApplied")
+                    : t("reader.rewriteStatusDone"),
+                }
+              : null;
 
     return (
       <section
         ref={(el) => {
           if (blockIds) registerHunkRef(blockIds, el);
         }}
-        className={`reader-chunk-group${diffInfo ? " has-diff" : ""}`}
+        className={`reader-chunk-group${diffInfo ? " has-diff" : ""}${isBusy ? " is-rewriting" : ""}${selected ? " is-selected" : ""}`}
         data-seg-kind="chunk"
+        data-chunk-id={chunkId}
         data-seg-start={chunk.startLine}
         data-seg-end={chunk.endLine}
         onMouseEnter={() => {
@@ -191,21 +226,58 @@ const ChunkGroupItem = memo(
         }}
       >
         <div className="reader-chunk-header">
-          <span className="reader-chunk-meta">
-            {t("reader.chunkGroupTitle", {
-              index: chunk.index + 1,
-              range: rangeText,
-              chars: chunk.chars,
-            })}
-          </span>
+          <div className="reader-chunk-header-left">
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={selected}
+              className={`reader-chunk-check${selected ? " is-checked" : ""}`}
+              title={t("reader.chunkSelectHint")}
+              onClick={(e) => {
+                onToggleSelect(chunkId, chunk.index, e.shiftKey);
+              }}
+            >
+              <span className="reader-chunk-check-box" aria-hidden>
+                {selected && (
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none">
+                    <path
+                      d="M2.2 6.2L4.8 8.8L9.8 3.2"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                )}
+              </span>
+              <span className="reader-chunk-meta">
+                {t("reader.chunkGroupTitle", {
+                  index: chunk.index + 1,
+                  range: rangeText,
+                  chars: chunk.chars,
+                })}
+              </span>
+            </button>
+            {statusBadge && (
+              <button
+                type="button"
+                className={`reader-chunk-status ${statusBadge.cls}`}
+                onClick={() => onInspectChunk?.(chunkId)}
+              >
+                {statusBadge.label}
+              </button>
+            )}
+          </div>
           {hasRewriteHandler && onRewriteChunk && (
             <div className="reader-chunk-actions">
               <button
                 type="button"
                 className="reader-chunk-btn"
-                disabled={rewriteRunning || !chunk.text.trim()}
+                disabled={isBusy || !chunk.text.trim()}
                 onClick={() =>
                   onRewriteChunk("rewrite", {
+                    id: chunkId,
+                    index: chunk.index,
                     text: chunk.text,
                     startLine: chunk.startLine,
                     endLine: chunk.endLine,
@@ -217,9 +289,11 @@ const ChunkGroupItem = memo(
               <button
                 type="button"
                 className="reader-chunk-btn"
-                disabled={rewriteRunning || !chunk.text.trim()}
+                disabled={isBusy || !chunk.text.trim()}
                 onClick={() =>
                   onRewriteChunk("expand", {
+                    id: chunkId,
+                    index: chunk.index,
                     text: chunk.text,
                     startLine: chunk.startLine,
                     endLine: chunk.endLine,
@@ -280,6 +354,7 @@ const ChunkGroupItem = memo(
     );
   },
   (prev, next) =>
+    prev.chunkId === next.chunkId &&
     prev.chunk.index === next.chunk.index &&
     prev.chunk.startLine === next.chunk.startLine &&
     prev.chunk.endLine === next.chunk.endLine &&
@@ -291,9 +366,13 @@ const ChunkGroupItem = memo(
     sameFindRanges(prev.findRanges, next.findRanges) &&
     prev.showBar === next.showBar &&
     prev.hunkTotal === next.hunkTotal &&
-    prev.rewriteRunning === next.rewriteRunning &&
+    prev.selected === next.selected &&
+    prev.chunkStatus === next.chunkStatus &&
+    prev.chunkApplied === next.chunkApplied &&
     prev.hasRewriteHandler === next.hasRewriteHandler &&
+    prev.onToggleSelect === next.onToggleSelect &&
     prev.onRewriteChunk === next.onRewriteChunk &&
+    prev.onInspectChunk === next.onInspectChunk &&
     prev.diffInfo?.hunkIndex === next.diffInfo?.hunkIndex &&
     (prev.diffInfo?.pureDeletes.length ?? 0) === (next.diffInfo?.pureDeletes.length ?? 0) &&
     sameInlineDiff(prev.diffInfo?.inlineDiff, next.diffInfo?.inlineDiff) &&
@@ -334,40 +413,95 @@ export function ChunkedEditorView({
   );
 
   const { lines: textLines, eol } = useMemo(() => splitDocumentLines(tab.text), [tab.text]);
+  const normalizedPath = useMemo(() => normalizeReaderPath(tab.path), [tab.path]);
 
-  // Keep chunk ranges stable across local edits and per-chunk rewrites:
-  // only re-split the whole document when switching files or changing chunkChars.
-  // Heavy calculations (diff placement, word-level Myers diff, paragraph word counts)
-  // are offloaded to Rust via `api.computeReaderChunkLayout` so the UI thread stays responsive.
+  // Frozen one-shot chunk snapshot: sliced ONCE when entering chunked display,
+  // never dynamically re-sliced on edits, rewrite applies, or diff Keep/Undo.
+  const frozenSnapshot = useReaderChunks((s) => s.byPath[normalizedPath]);
+  const selectedIds = useReaderChunks((s) => s.selectedByPath[normalizedPath]);
+  const ensureSnapshot = useReaderChunks((s) => s.ensureSnapshot);
+  const adjustChunk = useReaderChunks((s) => s.adjustChunk);
+  const reconcileExternalEdit = useReaderChunks((s) => s.reconcileExternalEdit);
+  const toggleSelectChunk = useReaderChunks((s) => s.toggleSelectChunk);
+  const selectAllChunks = useReaderChunks((s) => s.selectAllChunks);
+  const invertSelection = useReaderChunks((s) => s.invertSelection);
+  const clearSelection = useReaderChunks((s) => s.clearSelection);
+
+  const selectedSet = useMemo(() => new Set(selectedIds ?? []), [selectedIds]);
+  const onToggleSelect = useCallback(
+    (chunkId: string, chunkIndex: number, shiftKey: boolean) => {
+      toggleSelectChunk(tab.path, chunkId, chunkIndex, shiftKey);
+    },
+    [toggleSelectChunk, tab.path],
+  );
+
+  const rewriteSession = useReaderRewrite((s) => s.byPath[normalizedPath]);
+  const selectRewriteItem = useReaderRewrite((s) => s.selectItem);
+
   const [focusedChunkIdx, setFocusedChunkIdx] = useState<number | null>(null);
-  const pinnedRangesRef = useRef<{
-    chunkChars: number;
-    path: string;
-    lineCount: number;
-    ranges: Array<{ startLine: number; endLine: number; chars: number }>;
-  } | null>(null);
+  const prevLinesRef = useRef<{ path: string; lines: string[] }>({
+    path: tab.path,
+    lines: textLines,
+  });
+
+  // Ensure a one-shot snapshot exists as soon as this file is viewed in chunked mode.
+  useEffect(() => {
+    ensureSnapshot(tab.path, tab.text, chunkChars);
+  }, [tab.path, ensureSnapshot]);
+
+  // If an external edit (such as Reject/Undo of a pending diff) changed the line count
+  // without going through `onChunkChange` or `adjustChunk`, reconcile strictly against
+  // the frozen snapshot without ever re-splitting.
+  useEffect(() => {
+    const snap = useReaderChunks.getState().byPath[normalizedPath];
+    if (snap && snap.lineCount !== textLines.length) {
+      const prev =
+        prevLinesRef.current.path === tab.path ? prevLinesRef.current.lines : [];
+      reconcileExternalEdit(tab.path, prev, textLines, focusedChunkIdx);
+    }
+    prevLinesRef.current = { path: tab.path, lines: textLines };
+  }, [tab.path, normalizedPath, textLines, focusedChunkIdx, reconcileExternalEdit]);
 
   const [rustLayout, setRustLayout] = useState<{
     path: string;
     text: string;
     pendingDiffs: ReaderFileTab["pendingDiffs"];
-    chunkChars: number;
-    chunks: ReaderParagraphChunk[];
+    rangesKey: string;
     lineRanges: PendingDiffLineRange[];
     diffByChunk: Map<number, ChunkGroupDiffInfo>;
   } | null>(null);
 
   useEffect(() => {
-    pinnedRangesRef.current = null;
     setFocusedChunkIdx(null);
-  }, [tab.path, chunkChars]);
+  }, [tab.path]);
 
+  // Synchronously derive the active frozen ranges (falling back to a one-time split
+  // on the very first render frame before the effect commits the snapshot).
+  const activeRanges = useMemo(() => {
+    if (frozenSnapshot && frozenSnapshot.ranges.length > 0) {
+      return frozenSnapshot.ranges;
+    }
+    const fresh = splitLinesIntoParagraphChunks(textLines, chunkChars);
+    return fresh.map((c, idx) => ({
+      id: `init-${idx}`,
+      startLine: c.startLine,
+      endLine: c.endLine,
+    }));
+  }, [frozenSnapshot, textLines, chunkChars]);
+
+  const rangesKey = useMemo(
+    () => activeRanges.map((r) => `${r.startLine}:${r.endLine}`).join("|"),
+    [activeRanges],
+  );
+
+  // Offload diff placement & inline Myers word-diff to Rust using our exact frozen ranges.
   const layoutReqIdRef = useRef(0);
   useEffect(() => {
+    if (tab.pendingDiffs.length === 0) {
+      setRustLayout(null);
+      return;
+    }
     const reqId = ++layoutReqIdRef.current;
-    const pinned = pinnedRangesRef.current;
-    const hasPinned =
-      pinned != null && pinned.path === tab.path && pinned.chunkChars === chunkChars;
     const tLayoutStart = performance.now();
 
     void api
@@ -382,10 +516,11 @@ export function ChunkedEditorView({
           textAfter: d.textAfter,
           paragraphNumber: d.paragraphNumber,
         })),
-        pinnedRanges: hasPinned
-          ? pinned.ranges.map((r) => ({ startLine: r.startLine, endLine: r.endLine }))
-          : null,
-        prevLineCount: hasPinned ? pinned.lineCount : null,
+        pinnedRanges: activeRanges.map((r) => ({
+          startLine: r.startLine,
+          endLine: r.endLine,
+        })),
+        prevLineCount: textLines.length,
         focusedChunkIdx,
       })
       .then((res) => {
@@ -396,18 +531,6 @@ export function ChunkedEditorView({
           performance.now() - tLayoutStart,
           { chunksCount: res.chunks.length },
         );
-        const nextRanges = res.chunks.map((c) => ({
-          startLine: c.startLine,
-          endLine: c.endLine,
-          chars: c.chars,
-        }));
-        pinnedRangesRef.current = {
-          chunkChars,
-          path: tab.path,
-          lineCount: res.lineCount,
-          ranges: nextRanges,
-        };
-        const chunks = buildChunksFromRanges(textLines, nextRanges);
         const diffByChunk = new Map<number, ChunkGroupDiffInfo>();
         for (const cd of res.chunkDiffs) {
           diffByChunk.set(cd.chunkIndex, {
@@ -422,89 +545,69 @@ export function ChunkedEditorView({
           path: tab.path,
           text: tab.text,
           pendingDiffs: tab.pendingDiffs,
-          chunkChars,
-          chunks,
+          rangesKey,
           lineRanges: res.lineRanges,
           diffByChunk,
         });
       })
       .catch(() => {
-        // Fallback handled synchronously below if IPC ever fails
+        // Diff overlay unavailable if IPC fails
       });
-  }, [tab.path, tab.text, tab.pendingDiffs, chunkChars, focusedChunkIdx, textLines]);
+  }, [tab.path, tab.text, tab.pendingDiffs, chunkChars, activeRanges, rangesKey, textLines.length, focusedChunkIdx]);
 
-  const chunks = useMemo(() => {
-    if (
-      rustLayout &&
-      rustLayout.path === tab.path &&
-      rustLayout.text === tab.text &&
-      rustLayout.chunkChars === chunkChars
-    ) {
-      return rustLayout.chunks;
-    }
-    const pinned = pinnedRangesRef.current;
-    if (pinned && pinned.path === tab.path && pinned.chunkChars === chunkChars) {
-      if (pinned.lineCount === textLines.length) {
-        return buildChunksFromRanges(textLines, pinned.ranges);
-      }
-      const delta = textLines.length - pinned.lineCount;
-      const targetIdx = focusedChunkIdx ?? 0;
-      if (targetIdx >= 0 && targetIdx < pinned.ranges.length) {
-        const adjusted = pinned.ranges.map((r, i) => {
-          if (i < targetIdx) return r;
-          if (i === targetIdx) {
-            return {
-              startLine: r.startLine,
-              endLine: Math.max(r.startLine, r.endLine + delta),
-              chars: r.chars,
-            };
-          }
-          return {
-            startLine: Math.max(0, r.startLine + delta),
-            endLine: Math.max(0, r.endLine + delta),
-            chars: r.chars,
-          };
-        });
-        return buildChunksFromRanges(textLines, adjusted);
-      }
-    }
-    const fresh = splitLinesIntoParagraphChunks(textLines, chunkChars);
-    pinnedRangesRef.current = {
-      chunkChars,
-      path: tab.path,
-      lineCount: textLines.length,
-      ranges: fresh.map((c) => ({
-        startLine: c.startLine,
-        endLine: c.endLine,
-        chars: c.chars,
-      })),
-    };
-    return fresh;
-  }, [rustLayout, tab.path, tab.text, chunkChars, textLines, focusedChunkIdx]);
+  const chunks = useMemo(
+    () => buildChunksFromRanges(textLines, activeRanges),
+    [textLines, activeRanges],
+  );
 
   const lineRanges = useMemo(() => {
     if (
       rustLayout &&
       rustLayout.path === tab.path &&
       rustLayout.text === tab.text &&
-      rustLayout.pendingDiffs === tab.pendingDiffs
+      rustLayout.pendingDiffs === tab.pendingDiffs &&
+      rustLayout.rangesKey === rangesKey
     ) {
       return rustLayout.lineRanges;
     }
     return [];
-  }, [rustLayout, tab.path, tab.text, tab.pendingDiffs]);
+  }, [rustLayout, tab.path, tab.text, tab.pendingDiffs, rangesKey]);
 
   const diffByChunk = useMemo(() => {
     if (
       rustLayout &&
       rustLayout.path === tab.path &&
       rustLayout.text === tab.text &&
-      rustLayout.pendingDiffs === tab.pendingDiffs
+      rustLayout.pendingDiffs === tab.pendingDiffs &&
+      rustLayout.rangesKey === rangesKey
     ) {
       return rustLayout.diffByChunk;
     }
     return new Map<number, ChunkGroupDiffInfo>();
-  }, [rustLayout, tab.path, tab.text, tab.pendingDiffs]);
+  }, [rustLayout, tab.path, tab.text, tab.pendingDiffs, rangesKey]);
+
+  const rewriteByChunkId = useMemo(() => {
+    const map = new Map<string, { itemId: string; status: RewriteItemStatus; applied: boolean }>();
+    if (!rewriteSession) return map;
+    for (const item of rewriteSession.items) {
+      if (item.chunkId) {
+        map.set(item.chunkId, {
+          itemId: item.id,
+          status: item.status,
+          applied: item.applied,
+        });
+      }
+    }
+    return map;
+  }, [rewriteSession]);
+
+  const onInspectChunk = useCallback(
+    (chunkId: string) => {
+      const hit = rewriteByChunkId.get(chunkId);
+      if (hit) selectRewriteItem(tab.path, hit.itemId);
+    },
+    [rewriteByChunkId, selectRewriteItem, tab.path],
+  );
 
   const onChunkChange = useCallback(
     (chunkIndex: number, startLine: number, endLine: number, value: string) => {
@@ -512,33 +615,11 @@ export function ChunkedEditorView({
       const delta = newChunkLines.length - (endLine - startLine + 1);
       const nextLines = textLines.slice();
       nextLines.splice(startLine, endLine - startLine + 1, ...newChunkLines);
-      if (pinnedRangesRef.current) {
-        pinnedRangesRef.current = {
-          ...pinnedRangesRef.current,
-          lineCount: nextLines.length,
-          ranges:
-            delta !== 0
-              ? pinnedRangesRef.current.ranges.map((r, i) => {
-                  if (i < chunkIndex) return r;
-                  if (i === chunkIndex) {
-                    return {
-                      startLine: r.startLine,
-                      endLine: r.startLine + newChunkLines.length - 1,
-                      chars: r.chars,
-                    };
-                  }
-                  return {
-                    startLine: r.startLine + delta,
-                    endLine: r.endLine + delta,
-                    chars: r.chars,
-                  };
-                })
-              : pinnedRangesRef.current.ranges,
-        };
-      }
+      adjustChunk(tab.path, chunkIndex, delta, nextLines.length);
+      prevLinesRef.current = { path: tab.path, lines: nextLines };
       applyText(nextLines.join(eol));
     },
-    [applyText, textLines, eol],
+    [applyText, adjustChunk, tab.path, textLines, eol],
   );
 
   // Find overlay support
@@ -828,11 +909,54 @@ export function ChunkedEditorView({
     }
   }, []);
 
+  const selectedCount = selectedSet.size;
+  const allSelected = chunks.length > 0 && selectedCount === chunks.length;
+
   return (
     <div className="reader-editor-wrap reader-editor-wrap--chunked reader-editor-wrap--codemirror">
+      {chunks.length > 1 && (
+        <div className="reader-chunk-select-bar">
+          <span className="reader-chunk-select-summary">
+            {selectedCount > 0
+              ? t("reader.chunkSelectedCount", {
+                  selected: selectedCount,
+                  total: chunks.length,
+                })
+              : t("reader.chunkTotalCount", { total: chunks.length })}
+          </span>
+          <div className="reader-chunk-select-actions">
+            <button
+              type="button"
+              className="reader-chunk-select-btn"
+              onClick={() =>
+                allSelected ? clearSelection(tab.path) : selectAllChunks(tab.path)
+              }
+            >
+              {allSelected ? t("reader.chunkClearSelect") : t("reader.chunkSelectAll")}
+            </button>
+            <button
+              type="button"
+              className="reader-chunk-select-btn"
+              onClick={() => invertSelection(tab.path)}
+            >
+              {t("reader.chunkInvertSelect")}
+            </button>
+            {selectedCount > 0 && (
+              <button
+                type="button"
+                className="reader-chunk-select-btn"
+                onClick={() => clearSelection(tab.path)}
+              >
+                {t("reader.chunkClearSelect")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <div className="reader-editor-main" onMouseLeave={scheduleHideBar}>
         <div ref={setScrollNode} className="reader-editor-scroll">
           {chunks.map((chunk) => {
+            const chunkId = activeRanges[chunk.index]?.id ?? `chunk-${chunk.index}`;
             const find = findForSpan(chunk.startLine, chunk.endLine);
             const diffInfo = diffByChunk.get(chunk.index) ?? null;
             const showBar =
@@ -840,10 +964,12 @@ export function ChunkedEditorView({
               diffInfo.range != null &&
               diffInfo.hunkIndex >= 0 &&
               hoveredChunkIdx === chunk.index;
+            const rwState = rewriteByChunkId.get(chunkId);
 
             return (
               <ChunkGroupItem
-                key={`chunk-${chunk.index}`}
+                key={chunkId}
+                chunkId={chunkId}
                 chunk={chunk}
                 tab={tab}
                 scrollEl={scrollEl}
@@ -853,9 +979,13 @@ export function ChunkedEditorView({
                 diffInfo={diffInfo}
                 showBar={showBar}
                 hunkTotal={lineRanges.length}
-                rewriteRunning={!!rewriteRunning}
+                selected={selectedSet.has(chunkId)}
+                chunkStatus={rwState?.status ?? null}
+                chunkApplied={rwState?.applied ?? false}
                 hasRewriteHandler={!!onRewriteChunk}
+                onToggleSelect={onToggleSelect}
                 onRewriteChunk={onRewriteChunk}
+                onInspectChunk={onInspectChunk}
                 onChunkChange={onChunkChange}
                 onFocusChange={handleChunkFocusChange}
                 onShowBar={showBarForChunk}

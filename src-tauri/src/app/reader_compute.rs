@@ -724,34 +724,42 @@ fn compute_layout_inner(args: ComputeReaderLayoutArgs) -> ReaderChunkLayoutDto {
     let last_line = line_count.saturating_sub(1);
 
     let chunk_bounds: Vec<(usize, usize)> = if let Some(pinned) = args.pinned_ranges {
-        let prev_lc = args.prev_line_count.unwrap_or(line_count);
-        if prev_lc == line_count {
-            pinned
-                .into_iter()
-                .map(|r| {
-                    let s = r.start_line.min(last_line);
-                    let e = r.end_line.max(s).min(last_line);
-                    (s, e)
-                })
-                .collect()
+        if pinned.is_empty() {
+            split_paragraph_bounds(&line_words, args.chunk_chars, &hunks)
         } else {
-            let delta = line_count as isize - prev_lc as isize;
-            let target_idx = args.focused_chunk_idx.or_else(|| {
-                pinned.iter().position(|r| {
-                    let max_end = (r.end_line as isize + delta.max(0)).max(0) as usize;
-                    hunks
-                        .iter()
-                        .any(|h| h.tab_start >= r.start_line && h.tab_start <= max_end)
-                })
-            });
-            if let Some(ti) = target_idx.filter(|&ti| ti < pinned.len()) {
+            let prev_lc = args.prev_line_count.unwrap_or(line_count);
+            if prev_lc == line_count {
+                pinned
+                    .into_iter()
+                    .map(|r| {
+                        let s = r.start_line.min(last_line);
+                        let e = r.end_line.max(s).min(last_line);
+                        (s, e)
+                    })
+                    .collect()
+            } else {
+                // Static grouping invariant: never dynamically re-split when pinned ranges exist.
+                // Adjust only the affected chunk and shift subsequent chunks by `delta`.
+                let delta = line_count as isize - prev_lc as isize;
+                let target_idx = args
+                    .focused_chunk_idx
+                    .filter(|&ti| ti < pinned.len())
+                    .or_else(|| {
+                        pinned.iter().position(|r| {
+                            let max_end = (r.end_line as isize + delta.max(0)).max(0) as usize;
+                            hunks
+                                .iter()
+                                .any(|h| h.tab_start >= r.start_line && h.tab_start <= max_end)
+                        })
+                    })
+                    .unwrap_or_else(|| pinned.len() - 1);
                 pinned
                     .into_iter()
                     .enumerate()
                     .map(|(i, r)| {
-                        if i < ti {
+                        if i < target_idx {
                             (r.start_line.min(last_line), r.end_line.min(last_line))
-                        } else if i == ti {
+                        } else if i == target_idx {
                             let e = (r.end_line as isize + delta).max(r.start_line as isize) as usize;
                             (r.start_line.min(last_line), e.min(last_line))
                         } else {
@@ -761,8 +769,6 @@ fn compute_layout_inner(args: ComputeReaderLayoutArgs) -> ReaderChunkLayoutDto {
                         }
                     })
                     .collect()
-            } else {
-                split_paragraph_bounds(&line_words, args.chunk_chars, &hunks)
             }
         }
     } else {
