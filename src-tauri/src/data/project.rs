@@ -50,6 +50,9 @@ pub struct Project {
     /// the whole project. Each node is an agent type plus optional per-node
     /// config overrides (see [`crate::data::session::ChainNode`]).
     pub agent_chain: Option<Vec<ChainNode>>,
+    /// Optional project-wide anti-drift override. `None` inherits global settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_drift: Option<crate::ai::agent::core::directive::AntiDriftConfig>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -57,7 +60,11 @@ pub struct Project {
 fn map_project(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
     let raw: Option<String> = r.get(6)?;
     let chain_raw: Option<String> = r.get(10)?;
+    let anti_drift_raw: Option<String> = r.get(11).ok().flatten();
     let path: Option<String> = r.get(2)?;
+    let anti_drift = anti_drift_raw
+        .and_then(|s| serde_json::from_str::<crate::ai::agent::core::directive::AntiDriftConfig>(&s).ok())
+        .map(|c| c.normalized());
     Ok(Project {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -68,13 +75,14 @@ fn map_project(r: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
         llm_params: decode_llm_params(raw),
         context_window: r.get(7)?,
         agent_chain: decode_agent_chain(chain_raw),
+        anti_drift,
         created_at: r.get(8)?,
         updated_at: r.get(9)?,
     })
 }
 
 const SELECT_COLS: &str =
-    "id, name, path, sort_order, system_prompt, history_turns, llm_params, context_window, created_at, updated_at, agent_chain";
+    "id, name, path, sort_order, system_prompt, history_turns, llm_params, context_window, created_at, updated_at, agent_chain, anti_drift_json";
 
 /// Root directory for auto-created blank projects: `Documents/MoYanAgent/Project`.
 fn blank_projects_root() -> AppResult<PathBuf> {
@@ -131,6 +139,7 @@ pub fn create(conn: &DbConn, name: &str, path: Option<&str>) -> AppResult<Projec
         llm_params: ModelParamSettings::default(),
         context_window: None,
         agent_chain: None,
+        anti_drift: None,
         created_at: now,
         updated_at: now,
     })
@@ -237,6 +246,29 @@ pub fn set_path(conn: &DbConn, id: &str, path: Option<&str>) -> AppResult<()> {
     let n = conn.execute(
         "UPDATE projects SET path=?1, updated_at=?2 WHERE id=?3",
         params![normalized.as_deref(), updated, id],
+    )?;
+    if n == 0 {
+        return Err(AppError::NotFound(format!("project {id}")));
+    }
+    Ok(())
+}
+
+pub fn update_anti_drift(
+    conn: &DbConn,
+    id: &str,
+    config: Option<&crate::ai::agent::core::directive::AntiDriftConfig>,
+) -> AppResult<()> {
+    let json = match config {
+        Some(cfg) => Some(
+            serde_json::to_string(&cfg.clone().normalized())
+                .map_err(|e| AppError::Invalid(format!("failed to serialize anti_drift: {e}")))?,
+        ),
+        None => None,
+    };
+    let updated = now_ms();
+    let n = conn.execute(
+        "UPDATE projects SET anti_drift_json=?1, updated_at=?2 WHERE id=?3",
+        params![json, updated, id],
     )?;
     if n == 0 {
         return Err(AppError::NotFound(format!("project {id}")));

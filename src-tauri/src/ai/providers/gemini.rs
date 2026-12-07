@@ -253,11 +253,13 @@ pub(crate) fn build_body(request: &ChatRequest, stream_function_args: bool) -> V
             contents.push(content);
         }
     }
-    contents.push(content_from_parts(
-        "user",
-        Some(&request.prompt),
-        &request.attachments,
-    ));
+    let mut user_turn = content_from_parts("user", Some(&request.prompt), &request.attachments);
+    if let Some(reminder) = request.pre_user_reminder_text() {
+        if let Some(parts) = user_turn.get_mut("parts").and_then(|p| p.as_array_mut()) {
+            parts.insert(0, json!({ "text": reminder }));
+        }
+    }
+    contents.push(user_turn);
 
     for round in &request.tool_chain {
         append_gemini_assistant_tool_turn(&mut contents, &round.assistant);
@@ -267,6 +269,7 @@ pub(crate) fn build_body(request: &ChatRequest, stream_function_args: bool) -> V
         append_gemini_assistant_tool_turn(&mut contents, pending);
         append_gemini_tool_results(&mut contents, pending, &request.tool_results);
     }
+    append_gemini_in_loop_directives(&mut contents, request);
     append_gemini_todo_snapshot(&mut contents, request);
     append_vertex_continue_turns(&mut contents, request);
 
@@ -428,6 +431,24 @@ fn append_gemini_tool_results(
         })
         .collect();
     contents.push(json!({ "role": "user", "parts": parts }));
+}
+
+fn append_gemini_in_loop_directives(contents: &mut Vec<Value>, request: &ChatRequest) {
+    let Some(reminder) = request.in_loop_reminder_text() else {
+        return;
+    };
+    if let Some(last) = contents.last_mut() {
+        if last.get("role").and_then(|r| r.as_str()) == Some("user") {
+            if let Some(parts) = last.get_mut("parts").and_then(|p| p.as_array_mut()) {
+                parts.push(json!({ "text": reminder }));
+                return;
+            }
+        }
+    }
+    contents.push(json!({
+        "role": "user",
+        "parts": [{ "text": reminder }]
+    }));
 }
 
 fn append_gemini_todo_snapshot(contents: &mut Vec<Value>, request: &ChatRequest) {
@@ -1677,6 +1698,7 @@ mod tests {
             todo_snapshot: None,
             route_providers: Vec::new(),
             forced_tools: Vec::new(),
+            mid_system_directives: Vec::new(),
         }
     }
 

@@ -478,6 +478,10 @@ pub struct ChatRequest {
     /// Later turns of the same run drop the constraint so the model can
     /// finish in prose. Other SDKs ignore this field.
     pub forced_tools: Vec<String>,
+    /// Mid-conversation system directives (lazy skills, phase transitions,
+    /// persona handoffs, anti-loop corrections, anti-drift refreshes, UI
+    /// preference diffs) injected without mutating top-level `system_prompt`.
+    pub mid_system_directives: Vec<crate::ai::agent::core::directive::SystemDirective>,
 }
 
 impl ChatRequest {
@@ -487,6 +491,47 @@ impl ChatRequest {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Turn-boundary directives (phase switch, persona handoff, lazy skills,
+    /// anti-drift refresh, preference changes) placed directly BEFORE `prompt`
+    /// so `[history, pre_user_directives, prompt]` stays byte-identical across
+    /// every tool round of the turn.
+    pub fn pre_user_directives(&self) -> Vec<&crate::ai::agent::core::directive::SystemDirective> {
+        self.mid_system_directives
+            .iter()
+            .filter(|d| !d.is_in_loop())
+            .collect()
+    }
+
+    /// In-loop directives (`LoopCorrection`, `PermissionUpdate`) emitted after
+    /// `tool_results` as `<system-reminder>` user messages (never `role: "system"`
+    /// after `function_result`).
+    pub fn in_loop_directives(&self) -> Vec<&crate::ai::agent::core::directive::SystemDirective> {
+        self.mid_system_directives
+            .iter()
+            .filter(|d| d.is_in_loop())
+            .collect()
+    }
+
+    /// Rendered `<system-reminder>` combining all turn-boundary directives.
+    pub fn pre_user_reminder_text(&self) -> Option<String> {
+        let items: Vec<_> = self.pre_user_directives().into_iter().cloned().collect();
+        crate::ai::agent::core::directive::render_directives_as_reminder(&items)
+    }
+
+    /// Rendered `<system-reminder>` combining all in-loop directives.
+    pub fn in_loop_reminder_text(&self) -> Option<String> {
+        let items: Vec<_> = self.in_loop_directives().into_iter().cloned().collect();
+        crate::ai::agent::core::directive::render_directives_as_reminder(&items)
+    }
+
+    /// Rendered `<system-reminder>` fallback combining all `mid_system_directives`.
+    #[allow(dead_code)]
+    pub fn mid_system_reminder_text(&self) -> Option<String> {
+        crate::ai::agent::core::directive::render_directives_as_reminder(
+            &self.mid_system_directives,
+        )
     }
 }
 

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { ImportResult, ModelParamSettings, Project } from "../types";
+import type { AntiDriftConfig, ImportResult, ModelParamSettings, Project } from "../types";
 import { api } from "../api/tauri";
 import { sanitizeFsPath } from "../utils/sanitizePath";
 
@@ -19,6 +19,7 @@ interface ProjectStore {
     llmParams: ModelParamSettings,
     contextWindow: number | null,
   ) => Promise<void>;
+  updateAntiDrift: (id: string, config: AntiDriftConfig | null) => Promise<void>;
   exportProjects: (projectIds: string[], destPath: string) => Promise<void>;
   importArchive: (archivePath: string) => Promise<ImportResult>;
 }
@@ -66,6 +67,11 @@ export const useProject = create<ProjectStore>((set, get) => ({
 
   updateConfig: async (id, systemPrompt, historyTurns, llmParams, contextWindow) => {
     await api.updateProjectConfig(id, systemPrompt, historyTurns, llmParams, contextWindow);
+    await get().refreshList();
+  },
+
+  updateAntiDrift: async (id, config) => {
+    await api.updateProjectAntiDrift(id, config);
     await get().refreshList();
   },
 

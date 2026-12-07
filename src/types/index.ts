@@ -203,6 +203,10 @@ export interface Settings {
   http_proxy_url: string;
   /** Max retries inside the agent loop on HTTP 429 / rate-limit errors (0–20). */
   agent_loop_max_retries: number;
+  /** Global defaults for long-conversation anti-drift / instruction refresh. */
+  anti_drift: AntiDriftConfig;
+  /** Consecutive failures of the same tool before injecting anti-loop correction (0 disables). */
+  anti_loop_max_consecutive_failures: number;
   /** NovelAI image-generation tool credentials and default parameters. */
   novelai: NovelAiSettings;
   /** Reader rewrite / expand prompts and sampling parameters. */
@@ -328,6 +332,8 @@ export interface SettingsPatch {
   http_proxy_enabled?: boolean;
   http_proxy_url?: string;
   agent_loop_max_retries?: number;
+  anti_drift?: AntiDriftConfig;
+  anti_loop_max_consecutive_failures?: number;
   novelai?: NovelAiSettings;
   rewrite?: RewriteSettings;
 }
@@ -405,8 +411,51 @@ export interface Session {
   last_response_id?: string | null;
   /** Thinking key used when the cache chain was created. */
   cache_thinking_key?: string | null;
+  /** Per-session mid-conversation runtime state. */
+  runtime_state?: SessionRuntimeState;
+  /** Optional per-session anti-drift override; null/undefined inherits project/global. */
+  anti_drift?: AntiDriftConfig | null;
   created_at: number;
   updated_at: number;
+}
+
+export type WorkflowPhase = "plan" | "execute" | "review";
+
+export type AntiDriftMode = "auto_extract" | "custom" | "both";
+
+export interface AntiDriftConfig {
+  enabled: boolean;
+  intervalTurns: number;
+  minContextTokens: number;
+  mode: AntiDriftMode;
+  customPrompt: string;
+  refreshBeforeFinal: boolean;
+}
+
+export interface SessionRuntimePrefs {
+  style?: "concise" | "detailed" | "strict" | null;
+  language?: "zh-CN" | "en-US" | "ja-JP" | null;
+  outputFormat?: "markdown_structured" | "bullet_points" | "json_friendly" | null;
+  syncReaderFocus: boolean;
+}
+
+export interface ReaderFocusContext {
+  path: string;
+  selection?: string | null;
+  heading?: string | null;
+}
+
+export interface SessionRuntimeState {
+  workflowPhase?: WorkflowPhase | null;
+  lastInjectedPhase?: WorkflowPhase | null;
+  activePersonaId?: string | null;
+  lastInjectedPersonaId?: string | null;
+  loadedSkillIds: string[];
+  prefs: SessionRuntimePrefs;
+  lastInjectedPrefs?: SessionRuntimePrefs | null;
+  lastInjectedReaderPath?: string | null;
+  turnsSinceRefresh: number;
+  forceNextRefresh: boolean;
 }
 
 /**
@@ -508,6 +557,8 @@ export interface Project {
    * pipeline; null means single-agent runs.
    */
   agent_chain: string[] | null;
+  /** Optional project-wide anti-drift override; null inherits global settings. */
+  anti_drift?: AntiDriftConfig | null;
   created_at: number;
   updated_at: number;
 }

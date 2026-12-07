@@ -57,6 +57,30 @@ pub(crate) fn build_chat_body(request: &ChatRequest, allow_image_parts: bool) ->
             messages.push(message);
         }
     }
+    // Turn-boundary directives go directly BEFORE `user_content`
+    // (`model_output → system_input → user_input`) so the prefix up through
+    // `user_content` never shifts across tool-call rounds and matches Gemini
+    // Interactions API's `system_input` ordering rule.
+    let pre_user = request.pre_user_directives();
+    if !pre_user.is_empty() {
+        if echo {
+            if let Some(reminder) = request.pre_user_reminder_text() {
+                messages.push(json!({ "role": "user", "content": reminder }));
+            }
+        } else {
+            for directive in pre_user {
+                let text = directive.content.trim();
+                if !text.is_empty() {
+                    let role = if directive.prefer_system_role {
+                        "system"
+                    } else {
+                        "user"
+                    };
+                    messages.push(json!({ "role": role, "content": text }));
+                }
+            }
+        }
+    }
     messages.push(json!({ "role": "user", "content": user_content }));
 
     for round in &request.tool_chain {
@@ -67,6 +91,12 @@ pub(crate) fn build_chat_body(request: &ChatRequest, allow_image_parts: bool) ->
         append_openai_assistant_tool_turn(&mut messages, pending);
     }
     append_openai_tool_results(&mut messages, &request.tool_results);
+    // In-loop directives (after `role: "tool"` / `function_result`) MUST be
+    // emitted as `<system-reminder>` user messages — never `role: "system"` —
+    // to preserve prefix caching and avoid Gemini Interactions 400 errors.
+    if let Some(reminder) = request.in_loop_reminder_text() {
+        messages.push(json!({ "role": "user", "content": reminder }));
+    }
     if let Some(snap) = request.todo_snapshot_text() {
         messages.push(json!({ "role": "user", "content": snap }));
     }

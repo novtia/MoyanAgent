@@ -7,9 +7,11 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { openContextMenu } from "../context-menu";
 import { useSession } from "../../store/session";
+import { useSettings } from "../../store/settings";
 import { dialog } from "../ui";
 import type { SessionSummary } from "../../types";
 import { EMPTY_MODEL_PARAMS } from "../settings/llm/modelServices";
+import { DEFAULT_ANTI_DRIFT_CONFIG } from "../settings/system/AntiDriftEditorFields";
 import { ScopeConfigModal } from "./ScopeConfigModal";
 
 export function timeAgo(ts: number, t: TFunction): string {
@@ -49,6 +51,7 @@ export function SessionItem({
   const rename = useSession((st) => st.rename);
   const remove = useSession((st) => st.remove);
   const updateConfig = useSession((st) => st.updateConfig);
+  const active = useSession((st) => st.active);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
@@ -145,6 +148,17 @@ export function SessionItem({
             llmParams: {
               ...EMPTY_MODEL_PARAMS,
               ...(configTarget.llm_params ?? EMPTY_MODEL_PARAMS),
+            },
+          }}
+          antiDriftField={{
+            value:
+              active?.session.id === configTarget.id
+                ? (active.session.anti_drift ?? null)
+                : null,
+            inherited:
+              useSettings.getState().settings?.anti_drift ?? DEFAULT_ANTI_DRIFT_CONFIG,
+            onSave: async (cfg) => {
+              await useSession.getState().updateAntiDrift(configTarget.id, cfg);
             },
           }}
           onSave={async (systemPrompt, historyTurns, llmParams) => {

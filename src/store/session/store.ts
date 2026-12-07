@@ -1,12 +1,16 @@
 import { create } from "zustand";
 import type {
+  AntiDriftConfig,
   AssistantBlock,
   ChainEntry,
   ImageRefAbs,
   MessageAbs,
   MessageOutlineItem,
   ModelParamSettings,
+  ReaderFocusContext,
+  SessionRuntimePrefs,
   SessionWithMessagesAbs,
+  WorkflowPhase,
 } from "../../types";
 import { api } from "../../api/tauri";
 import {
@@ -644,6 +648,72 @@ export const useSession = create<SessionStore>((set, get) => {
           },
         });
       }
+    }
+  },
+
+  setWorkflowPhase: async (phase) => {
+    const id = get().activeId;
+    if (!id) return;
+    try {
+      const updated = await api.setSessionWorkflowPhase(id, phase);
+      const active = get().active;
+      if (active && active.session.id === id) {
+        set({ active: { ...active, session: updated } });
+      }
+    } catch (e) {
+      console.warn(e);
+    }
+  },
+
+  setPersona: async (personaId) => {
+    const id = get().activeId;
+    if (!id) return;
+    try {
+      const updated = await api.setSessionPersona(id, personaId);
+      const active = get().active;
+      if (active && active.session.id === id) {
+        set({ active: { ...active, session: updated } });
+      }
+    } catch (e) {
+      console.warn(e);
+    }
+  },
+
+  updateRuntimePrefs: async (prefs) => {
+    const id = get().activeId;
+    if (!id) return;
+    try {
+      const updated = await api.updateSessionRuntimePrefs(id, prefs);
+      const active = get().active;
+      if (active && active.session.id === id) {
+        set({ active: { ...active, session: updated } });
+      }
+    } catch (e) {
+      console.warn(e);
+    }
+  },
+
+  updateAntiDrift: async (id, config) => {
+    try {
+      const updated = await api.updateSessionAntiDrift(id, config);
+      const active = get().active;
+      if (active && active.session.id === id) {
+        set({ active: { ...active, session: updated } });
+      }
+    } catch (e) {
+      console.warn(e);
+    }
+  },
+
+  triggerAntiDriftRefresh: async (id) => {
+    try {
+      const updated = await api.triggerSessionAntiDriftRefresh(id);
+      const active = get().active;
+      if (active && active.session.id === id) {
+        set({ active: { ...active, session: updated } });
+      }
+    } catch (e) {
+      console.warn(e);
     }
   },
 
@@ -1399,6 +1469,14 @@ export const useSession = create<SessionStore>((set, get) => {
           active && active.session.id === sid
             ? effectiveSessionForLog(active.session)
             : null;
+        let readerFocus: ReaderFocusContext | null = null;
+        if (active && active.session.id === sid && active.session.runtime_state?.prefs?.syncReaderFocus) {
+          const rp = useRightPanel.getState();
+          const activeTab = rp.tabs.find((t) => t.id === rp.activeTabId);
+          if (activeTab && activeTab.kind === "reader" && activeTab.path) {
+            readerFocus = { path: activeTab.path };
+          }
+        }
         await api.generateImage(
           {
             session_id: sid,
@@ -1406,6 +1484,7 @@ export const useSession = create<SessionStore>((set, get) => {
             attachment_ids: attachmentIds,
             aspect_ratio: aspectRatio,
             image_size: imageSize,
+            ...(readerFocus ? { reader_focus: readerFocus } : {}),
             ...(videoModel
               ? {
                   video_mode: c.videoMode,

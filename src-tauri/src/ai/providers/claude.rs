@@ -96,11 +96,23 @@ fn build_body(request: &ChatRequest) -> Value {
             messages.push(message);
         }
     }
-    messages.push(message_from_parts(
-        "user",
-        Some(&request.prompt),
-        &request.attachments,
-    ));
+    let mut user_msg = message_from_parts("user", Some(&request.prompt), &request.attachments);
+    if let Some(reminder) = request.pre_user_reminder_text() {
+        match user_msg.get_mut("content") {
+            Some(Value::Array(blocks)) => {
+                blocks.insert(0, json!({ "type": "text", "text": reminder }));
+            }
+            Some(Value::String(s)) => {
+                if s.trim().is_empty() {
+                    *s = reminder;
+                } else {
+                    *s = format!("{reminder}\n\n{s}");
+                }
+            }
+            _ => {}
+        }
+    }
+    messages.push(user_msg);
 
     for round in &request.tool_chain {
         append_claude_assistant_tool_turn(&mut messages, &round.assistant);
@@ -112,6 +124,7 @@ fn build_body(request: &ChatRequest) -> Value {
     if !request.tool_results.is_empty() {
         append_claude_tool_results(&mut messages, &request.tool_results);
     }
+    append_claude_in_loop_directives(&mut messages, request);
     append_claude_todo_snapshot(&mut messages, request);
 
     let mut body = json!({
@@ -190,6 +203,32 @@ fn append_claude_tool_results(messages: &mut Vec<Value>, tool_results: &[ToolRes
         })
         .collect();
     messages.push(json!({ "role": "user", "content": blocks }));
+}
+
+fn append_claude_in_loop_directives(messages: &mut Vec<Value>, request: &ChatRequest) {
+    let Some(reminder) = request.in_loop_reminder_text() else {
+        return;
+    };
+    if let Some(last) = messages.last_mut() {
+        if last.get("role").and_then(|r| r.as_str()) == Some("user") {
+            match last.get_mut("content") {
+                Some(Value::Array(blocks)) => {
+                    blocks.push(json!({ "type": "text", "text": reminder }));
+                    return;
+                }
+                Some(Value::String(s)) => {
+                    s.push_str("\n\n");
+                    s.push_str(&reminder);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": reminder }]
+    }));
 }
 
 /// Anthropic requires alternating roles; tool_result is already a user

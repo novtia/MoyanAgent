@@ -191,6 +191,13 @@ pub struct Session {
     /// Thinking type (`enabled`/`disabled`) used when the cache chain was created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_thinking_key: Option<String>,
+    /// Per-session runtime state (workflow phase, active persona, loaded skills,
+    /// hot-switched preferences, anti-drift turn counter).
+    #[serde(default)]
+    pub runtime_state: crate::ai::agent::core::directive::SessionRuntimeState,
+    /// Optional per-session anti-drift override. `None` inherits project/global settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_drift: Option<crate::ai::agent::core::directive::AntiDriftConfig>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -330,6 +337,8 @@ pub fn create(conn: &DbConn, title: Option<String>, model: Option<String>) -> Ap
         spawn_task_id: None,
         last_response_id: None,
         cache_thinking_key: None,
+        runtime_state: Default::default(),
+        anti_drift: None,
         created_at: now,
         updated_at: now,
     })
@@ -398,6 +407,8 @@ pub fn create_temp(
         spawn_task_id: spawn_task_id.map(|s| s.to_string()),
         last_response_id: None,
         cache_thinking_key: None,
+        runtime_state: Default::default(),
+        anti_drift: None,
         created_at: now,
         updated_at: now,
     })
@@ -976,7 +987,8 @@ fn map_search_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSearchR
 pub fn get(conn: &DbConn, id: &str) -> AppResult<Session> {
     let mut stmt = conn.prepare(
         "SELECT id, title, model, system_prompt, history_turns, llm_params, context_window, context_window_used, agent_type, project_id, created_at, updated_at, agent_chain, provider_id,
-                parent_session_id, is_temporary, spawn_task_id, last_response_id, cache_thinking_key
+                parent_session_id, is_temporary, spawn_task_id, last_response_id, cache_thinking_key,
+                runtime_state_json, anti_drift_json
          FROM sessions WHERE id=?1",
     )?;
     let mut rows = stmt.query(params![id])?;
@@ -984,6 +996,14 @@ pub fn get(conn: &DbConn, id: &str) -> AppResult<Session> {
         let raw: Option<String> = row.get(5)?;
         let chain_raw: Option<String> = row.get(12)?;
         let is_temporary: i64 = row.get(15).unwrap_or(0);
+        let runtime_raw: Option<String> = row.get(19).ok().flatten();
+        let anti_drift_raw: Option<String> = row.get(20).ok().flatten();
+        let runtime_state = runtime_raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let anti_drift = anti_drift_raw
+            .and_then(|s| serde_json::from_str::<crate::ai::agent::core::directive::AntiDriftConfig>(&s).ok())
+            .map(|c| c.normalized());
         Ok(Session {
             id: row.get(0)?,
             title: row.get(1)?,
@@ -1002,12 +1022,57 @@ pub fn get(conn: &DbConn, id: &str) -> AppResult<Session> {
             spawn_task_id: row.get(16)?,
             last_response_id: row.get(17)?,
             cache_thinking_key: row.get(18)?,
+            runtime_state,
+            anti_drift,
             created_at: row.get(10)?,
             updated_at: row.get(11)?,
         })
     } else {
         Err(AppError::NotFound(format!("session {id}")))
     }
+}
+
+/// Persist updated [`SessionRuntimeState`] without clearing the upstream cache chain.
+pub fn update_runtime_state(
+    conn: &DbConn,
+    id: &str,
+    state: &crate::ai::agent::core::directive::SessionRuntimeState,
+) -> AppResult<()> {
+    let json = serde_json::to_string(state)
+        .map_err(|e| AppError::Invalid(format!("failed to serialize runtime_state: {e}")))?;
+    let updated = now_ms();
+    let n = conn.execute(
+        "UPDATE sessions SET runtime_state_json=?1, updated_at=?2 WHERE id=?3",
+        params![json, updated, id],
+    )?;
+    if n == 0 {
+        return Err(AppError::NotFound(format!("session {id}")));
+    }
+    Ok(())
+}
+
+/// Persist or clear a per-session [`AntiDriftConfig`] override.
+pub fn update_anti_drift(
+    conn: &DbConn,
+    id: &str,
+    config: Option<&crate::ai::agent::core::directive::AntiDriftConfig>,
+) -> AppResult<()> {
+    let json = match config {
+        Some(cfg) => Some(
+            serde_json::to_string(&cfg.clone().normalized())
+                .map_err(|e| AppError::Invalid(format!("failed to serialize anti_drift: {e}")))?,
+        ),
+        None => None,
+    };
+    let updated = now_ms();
+    let n = conn.execute(
+        "UPDATE sessions SET anti_drift_json=?1, updated_at=?2 WHERE id=?3",
+        params![json, updated, id],
+    )?;
+    if n == 0 {
+        return Err(AppError::NotFound(format!("session {id}")));
+    }
+    Ok(())
 }
 
 pub fn touch(conn: &DbConn, id: &str) -> AppResult<()> {

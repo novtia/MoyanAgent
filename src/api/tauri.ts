@@ -4,6 +4,7 @@ import type { Role } from "../store/roleState";
 import type {
   AgentDefinitionInfo,
   AgentSummary,
+  AntiDriftConfig,
   AttachmentDraft,
   BackupListItem,
   BackupModule,
@@ -24,9 +25,11 @@ import type {
   ProjectTextFile,
   PendingDiffRow,
   PendingDiffRevert,
+  ReaderFocusContext,
   RemoteModelEndpoint,
   RemoteModelInfo,
   RestoreResult,
+  SessionRuntimePrefs,
   SessionSearchResult,
   SessionSearchHit,
   SessionSummary,
@@ -43,6 +46,7 @@ import type {
   AgentToolSpec,
   SkillInfo,
   WebSearchOutcome,
+  WorkflowPhase,
   NovelAiStatus,
 } from "../types";
 
@@ -136,9 +140,31 @@ export const api = {
     invoke<void>("set_session_agent_chain", {
       args: { id, chain },
     }),
+  setSessionWorkflowPhase: (id: string, phase: WorkflowPhase | null) =>
+    invoke<Session>("set_session_workflow_phase", {
+      args: { id, phase },
+    }),
+  setSessionPersona: (id: string, personaId: string | null) =>
+    invoke<Session>("set_session_persona", {
+      args: { id, personaId },
+    }),
+  updateSessionRuntimePrefs: (id: string, prefs: SessionRuntimePrefs) =>
+    invoke<Session>("update_session_runtime_prefs", {
+      args: { id, prefs },
+    }),
+  updateSessionAntiDrift: (id: string, config: AntiDriftConfig | null) =>
+    invoke<Session>("update_session_anti_drift", {
+      args: { id, config },
+    }),
+  triggerSessionAntiDriftRefresh: (id: string) =>
+    invoke<Session>("trigger_session_anti_drift_refresh", { id }),
   setProjectAgentChain: (id: string, chain: ChainEntry[]) =>
     invoke<void>("set_project_agent_chain", {
       args: { id, chain },
+    }),
+  updateProjectAntiDrift: (id: string, config: AntiDriftConfig | null) =>
+    invoke<Project>("update_project_anti_drift", {
+      args: { id, config },
     }),
   deleteSession: (id: string) => invoke<void>("delete_session", { id }),
   loadSession: (id: string) =>
@@ -243,6 +269,7 @@ export const api = {
       watermark?: boolean;
       camera_fixed?: boolean | null;
       seed?: number | null;
+      reader_focus?: ReaderFocusContext | null;
     },
     session?: Session | null,
   ) => {

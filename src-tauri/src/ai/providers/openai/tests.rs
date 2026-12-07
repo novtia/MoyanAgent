@@ -105,6 +105,7 @@ fn responses_cache_continue_omits_tools_and_instructions() {
         todo_snapshot: None,
         route_providers: Vec::new(),
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     };
     let body = build_responses_body(&request);
     assert_eq!(body["previous_response_id"], "resp_prev");
@@ -165,6 +166,7 @@ fn todo_snapshot_is_the_last_input_item() {
         todo_snapshot: Some("<todolist>\n✔ #1 a [done]\n☐ #2 b [pending]\n</todolist>".into()),
         route_providers: Vec::new(),
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     };
     let chat = build_chat_body(&request, false);
     let messages = chat["messages"].as_array().expect("messages");
@@ -228,6 +230,7 @@ fn openrouter_route_providers_become_provider_only() {
         todo_snapshot: None,
         route_providers: vec!["alibaba".into(), "together".into()],
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     };
     let body = build_chat_body(&request, false);
     assert_eq!(body["provider"]["only"], json!(["alibaba", "together"]));
@@ -268,6 +271,7 @@ fn echo_endpoint_never_sends_system_role() {
         todo_snapshot: None,
         route_providers: Vec::new(),
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     };
     let body = build_chat_body(&request, false);
     let messages = body["messages"].as_array().expect("messages");
@@ -320,6 +324,7 @@ fn echo_endpoint_sends_persona_from_params() {
         todo_snapshot: None,
         route_providers: Vec::new(),
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     };
     let body = build_chat_body(&request, false);
     assert_eq!(body["persona"], "Emily Dickinson");
@@ -365,6 +370,7 @@ fn empty_route_providers_omit_openrouter_provider_field() {
         todo_snapshot: None,
         route_providers: Vec::new(),
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     };
     let body = build_chat_body(&request, false);
     assert!(body.get("provider").is_none());
@@ -514,6 +520,7 @@ fn route_providers_ignored_off_openrouter() {
         todo_snapshot: None,
         route_providers: vec!["openai".into()],
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     };
     let body = build_chat_body(&request, false);
     assert!(body.get("provider").is_none());
@@ -975,6 +982,7 @@ fn openrouter_chat_request(model: &str, with_tools: bool) -> ChatRequest {
         todo_snapshot: None,
         route_providers: Vec::new(),
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     }
 }
 
@@ -1100,4 +1108,55 @@ fn openrouter_images_response_decodes_media_type() {
     assert_eq!(resp.usage.total_tokens, Some(3));
     assert!(resp.tool_calls.is_empty());
     assert!(resp.text.is_none());
+}
+
+
+#[test]
+fn mid_system_directives_preserve_prefix_and_never_emit_system_after_tool() {
+    use crate::ai::agent::core::directive::{SystemDirective, WorkflowPhase};
+    use crate::ai::chat::{PendingAssistantTurn, ProviderToolCall, ToolChainRound, ToolResultMessage};
+
+    let mut req = openrouter_chat_request("google/gemini-4-hydrogen", true);
+    req.system_prompt = "Static base system prompt.".into();
+    req.prompt = "Do the task.".into();
+    req.mid_system_directives = vec![
+        SystemDirective::phase_transition(None, WorkflowPhase::Review, "Review only."),
+    ];
+
+    let round1 = build_chat_body(&req, false);
+    let m1 = round1["messages"].as_array().unwrap();
+    // Order: [system(base), system(phase_transition), user(prompt)]
+    assert_eq!(m1[0]["role"], "system");
+    assert_eq!(m1[1]["role"], "system");
+    assert!(m1[1]["content"].as_str().unwrap().contains("<phase-transition"));
+    assert_eq!(m1[2]["role"], "user");
+    assert_eq!(m1[2]["content"], "Do the task.");
+
+    // Round 2: tool round + in-loop LoopCorrection directive.
+    req.tool_chain.push(ToolChainRound {
+        assistant: PendingAssistantTurn {
+            text: None,
+            thinking_content: None,
+            tool_calls: vec![ProviderToolCall::new("call_1", "Read", json!({"path": "a.rs"}))],
+        },
+        results: vec![ToolResultMessage {
+            tool_call_id: "call_1".into(),
+            content: json!({"error": "not found"}),
+            is_error: true,
+        }],
+    });
+    req.mid_system_directives
+        .push(SystemDirective::loop_correction("Read", 3));
+
+    let round2 = build_chat_body(&req, false);
+    let m2 = round2["messages"].as_array().unwrap();
+    // Prefix up through user prompt MUST be 100% byte-identical across tool rounds!
+    assert_eq!(&m2[..3], &m1[..3]);
+    // Tool round followed by `<system-reminder>` with role `"user"` (NEVER `"system"` after `"tool"`).
+    assert_eq!(m2[3]["role"], "assistant");
+    assert_eq!(m2[4]["role"], "tool");
+    assert_eq!(m2[5]["role"], "user");
+    let reminder = m2[5]["content"].as_str().unwrap();
+    assert!(reminder.starts_with("<system-reminder>"));
+    assert!(reminder.contains("<loop-correction"));
 }

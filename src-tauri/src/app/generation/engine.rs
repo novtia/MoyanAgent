@@ -849,6 +849,37 @@ pub(crate) async fn run_generation_with_options(
                 }
             }
         }
+        for directive in &request.mid_system_directives {
+            let (kind_key, label) = match &directive.kind {
+                crate::ai::agent::core::directive::DirectiveKind::DynamicContext { .. } => {
+                    ("dynamic_context", "动态上下文")
+                }
+                crate::ai::agent::core::directive::DirectiveKind::LazySkill { name, .. } => {
+                    ("lazy_skill", name.as_str())
+                }
+                crate::ai::agent::core::directive::DirectiveKind::PhaseTransition { .. } => {
+                    ("phase_transition", "阶段切换指令")
+                }
+                crate::ai::agent::core::directive::DirectiveKind::PersonaHandoff { name, .. } => {
+                    ("persona_handoff", name.as_str())
+                }
+                crate::ai::agent::core::directive::DirectiveKind::LoopCorrection { .. } => {
+                    ("loop_correction", "防死循环纠偏")
+                }
+                crate::ai::agent::core::directive::DirectiveKind::PermissionUpdate { .. } => {
+                    ("permission_update", "权限变更指令")
+                }
+                crate::ai::agent::core::directive::DirectiveKind::AntiDriftRefresh { .. } => {
+                    ("anti_drift_refresh", "防指令漂移加固")
+                }
+                crate::ai::agent::core::directive::DirectiveKind::PreferenceChange { .. } => {
+                    ("preference_change", "运行时偏好热切换")
+                }
+            };
+            state
+                .session_logger
+                .log_context(&ctx, kind_key, label, &directive.content);
+        }
     }
 
     // Merge per-session system instructions into the definition body so
@@ -892,9 +923,14 @@ pub(crate) async fn run_generation_with_options(
 
     let query_engine = state.query_engine.clone();
     let task_store = state.task_store.clone();
-    let role_state_scope_id = {
+    let (role_state_scope_id, phase_permission_override) = {
         let conn = state.conn()?;
-        crate::data::role_state::resolve_role_state_scope(&conn, session_id)?
+        let scope = crate::data::role_state::resolve_role_state_scope(&conn, session_id)?;
+        let perm = session::get(&conn, session_id)
+            .ok()
+            .and_then(|s| s.runtime_state.workflow_phase)
+            .map(|phase| phase.permission_mode());
+        (scope, perm)
     };
 
     // Awaited directly rather than raced against the abort signal. The run
@@ -912,7 +948,7 @@ pub(crate) async fn run_generation_with_options(
         task_store,
         engine: query_engine,
         initial_attachments: Vec::new(),
-        permission_override: None,
+        permission_override: phase_permission_override,
         parent_system_prompt: None,
         on_text_delta,
         on_tool_event,

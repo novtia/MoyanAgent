@@ -96,6 +96,7 @@ pub(crate) fn build_responses_full_input(request: &ChatRequest, cache_head: bool
     for turn in &request.history {
         append_responses_history_turn(&mut input, turn);
     }
+    append_responses_pre_user_directives(&mut input, request);
     input.push(responses_message(
         "user",
         Some(&request.prompt),
@@ -108,6 +109,7 @@ pub(crate) fn build_responses_full_input(request: &ChatRequest, cache_head: bool
         append_responses_pending_assistant(&mut input, pending);
     }
     append_responses_tool_results(&mut input, &request.tool_results);
+    append_responses_in_loop_directives(&mut input, request);
     append_responses_todo_snapshot(&mut input, request);
     input
 }
@@ -123,6 +125,7 @@ pub(crate) fn build_responses_delta_input(request: &ChatRequest) -> Vec<Value> {
             append_responses_tool_results(&mut input, &request.tool_results);
         }
         if !input.is_empty() {
+            append_responses_in_loop_directives(&mut input, request);
             append_responses_todo_snapshot(&mut input, request);
             return input;
         }
@@ -130,11 +133,13 @@ pub(crate) fn build_responses_delta_input(request: &ChatRequest) -> Vec<Value> {
     if let Some(round) = request.tool_chain.last() {
         append_responses_tool_results(&mut input, &round.results);
         if !input.is_empty() {
+            append_responses_in_loop_directives(&mut input, request);
             append_responses_todo_snapshot(&mut input, request);
             return input;
         }
     }
     // New user turn continuing a prior session cache chain.
+    append_responses_pre_user_directives(&mut input, request);
     input.push(responses_message(
         "user",
         Some(&request.prompt),
@@ -212,6 +217,26 @@ pub(crate) fn append_responses_tool_results(
             "call_id": tr.tool_call_id,
             "output": output,
         }));
+    }
+}
+
+fn append_responses_pre_user_directives(input: &mut Vec<Value>, request: &ChatRequest) {
+    for directive in request.pre_user_directives() {
+        let text = directive.content.trim();
+        if !text.is_empty() {
+            let role = if directive.prefer_system_role {
+                "system"
+            } else {
+                "user"
+            };
+            input.push(responses_message(role, Some(text), &[]));
+        }
+    }
+}
+
+fn append_responses_in_loop_directives(input: &mut Vec<Value>, request: &ChatRequest) {
+    if let Some(reminder) = request.in_loop_reminder_text() {
+        input.push(responses_message("user", Some(&reminder), &[]));
     }
 }
 

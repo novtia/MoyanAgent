@@ -128,6 +128,8 @@ pub(crate) struct GenerateReq {
     pub(crate) camera_fixed: Option<bool>,
     #[serde(default)]
     pub(crate) seed: Option<i64>,
+    #[serde(default)]
+    pub(crate) reader_focus: Option<crate::ai::agent::core::directive::ReaderFocusContext>,
 }
 
 pub(crate) fn video_attachment_role(mode: &str, mime: &str, index: usize) -> Option<String> {
@@ -436,11 +438,16 @@ pub async fn generate_image(
         )?;
         chat_request.context_window = Some(resolved.context_window);
         apply_session_response_cache(&conn, &req.session_id, &session_config, &mut chat_request)?;
-        crate::ai::agent::exec::engine::inject_skill_cites_from_prompt(
+        assemble_turn_mid_system_directives(
             &app,
-            &mut chat_request,
+            &conn,
+            &state,
+            &session_config,
+            &s,
+            &session_prompt,
             effective_prompt,
-            &s.enabled_skill_ids,
+            req.reader_focus.as_ref(),
+            &mut chat_request,
         );
         (
             chat_request,
@@ -810,6 +817,155 @@ pub fn save_cancelled_message(
     )
 }
 
+/// Assemble cache-friendly mid-conversation system directives for this turn:
+/// 1. Lazy skill deduplication (`@skill` cites)
+/// 2. Workflow phase transition (`Plan` / `Execute` / `Review`)
+/// 3. Single-thread multi-persona handoff (`active_persona_id`)
+/// 5. Long-conversation anti-drift / instruction refresh
+/// 6. UI preference hot-switching + active Reader focus sync
+#[allow(clippy::too_many_arguments)]
+fn assemble_turn_mid_system_directives(
+    app: &AppHandle,
+    conn: &db::DbConn,
+    state: &AppState,
+    session_config: &session::Session,
+    global_settings: &settings::Settings,
+    base_system_prompt: &str,
+    effective_prompt: &str,
+    reader_focus: Option<&crate::ai::agent::core::directive::ReaderFocusContext>,
+    chat_request: &mut chat::ChatRequest,
+) {
+    use crate::ai::agent::core::directive::{
+        build_anti_drift_anchor, diff_runtime_prefs, SystemDirective,
+    };
+
+    let mut rt = session_config.runtime_state.clone();
+    let mut dirty = false;
+
+    // 1) Lazy-load @skill cites with per-session deduplication
+    let newly_loaded = crate::ai::agent::exec::engine::inject_lazy_skill_directives(
+        app,
+        chat_request,
+        effective_prompt,
+        &global_settings.enabled_skill_ids,
+        &mut rt.loaded_skill_ids,
+    );
+    if !newly_loaded.is_empty() {
+        dirty = true;
+    }
+
+    // 2) Single-session workflow phase state machine (Plan / Execute / Review)
+    if rt.workflow_phase != rt.last_injected_phase {
+        if let Some(target_phase) = rt.workflow_phase {
+            let instructions =
+                crate::ai::agent::config::prompts::phase_transition_instructions(target_phase);
+            chat_request
+                .mid_system_directives
+                .push(SystemDirective::phase_transition(
+                    rt.last_injected_phase,
+                    target_phase,
+                    instructions,
+                ));
+        }
+        rt.last_injected_phase = rt.workflow_phase;
+        dirty = true;
+    }
+
+    // 3) Single-thread multi-persona handoff
+    if rt.active_persona_id != rt.last_injected_persona_id {
+        if let Some(ref persona_id) = rt.active_persona_id {
+            if let Ok(def) = super::params::resolve_generation_definition(state, persona_id) {
+                let display_name = if def.agent_type.trim().is_empty() {
+                    persona_id.clone()
+                } else {
+                    def.agent_type.clone()
+                };
+                chat_request
+                    .mid_system_directives
+                    .push(SystemDirective::persona_handoff(
+                        persona_id.clone(),
+                        display_name,
+                        def.system_prompt,
+                    ));
+            }
+        }
+        rt.last_injected_persona_id = rt.active_persona_id.clone();
+        dirty = true;
+    }
+
+    // 5) Long-conversation anti-drift / instruction refresh
+    let project_anti_drift = session_config
+        .project_id
+        .as_deref()
+        .and_then(|pid| crate::data::project::get(conn, pid).ok())
+        .and_then(|p| p.anti_drift);
+    let effective_anti_drift = session_config
+        .anti_drift
+        .clone()
+        .or(project_anti_drift)
+        .unwrap_or_else(|| global_settings.anti_drift.clone())
+        .normalized();
+
+    if effective_anti_drift.enabled {
+        rt.turns_since_refresh = rt.turns_since_refresh.saturating_add(1);
+        dirty = true;
+        let meets_token_floor = effective_anti_drift.min_context_tokens == 0
+            || session_config.context_window_used
+                >= i64::from(effective_anti_drift.min_context_tokens);
+        let due = rt.force_next_refresh
+            || (rt.turns_since_refresh >= effective_anti_drift.interval_turns && meets_token_floor);
+        if due {
+            if let Some(anchor) = build_anti_drift_anchor(base_system_prompt, &effective_anti_drift)
+            {
+                let turn_count = rt.turns_since_refresh;
+                chat_request
+                    .mid_system_directives
+                    .push(SystemDirective::anti_drift_refresh(turn_count, anchor));
+                rt.turns_since_refresh = 0;
+                rt.force_next_refresh = false;
+                let _ = app.emit(
+                    "session://anti-drift-refreshed",
+                    serde_json::json!({
+                        "sessionId": session_config.id,
+                        "turnCount": turn_count,
+                    }),
+                );
+            } else if rt.force_next_refresh {
+                rt.force_next_refresh = false;
+            }
+        }
+    } else if rt.force_next_refresh {
+        rt.force_next_refresh = false;
+        dirty = true;
+    }
+
+    // 6) UI preference hot-switching + Reader focus sync (diff-based)
+    if let Some(summary) = diff_runtime_prefs(
+        rt.last_injected_prefs.as_ref(),
+        &rt.prefs,
+        reader_focus,
+        rt.last_injected_reader_path.as_deref(),
+    ) {
+        chat_request
+            .mid_system_directives
+            .push(SystemDirective::preference_change(summary));
+        rt.last_injected_prefs = Some(rt.prefs.clone());
+        if rt.prefs.sync_reader_focus {
+            if let Some(focus) = reader_focus {
+                let p = focus.path.trim();
+                if !p.is_empty() {
+                    rt.last_injected_reader_path = Some(p.to_string());
+                }
+            }
+        }
+        dirty = true;
+    }
+
+    if dirty {
+        let _ = session::update_runtime_state(conn, &session_config.id, &rt);
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct RegenerateReq {
     pub(crate) session_id: String,
@@ -830,6 +986,8 @@ pub(crate) struct RegenerateReq {
     pub(crate) camera_fixed: Option<bool>,
     #[serde(default)]
     pub(crate) seed: Option<i64>,
+    #[serde(default)]
+    pub(crate) reader_focus: Option<crate::ai::agent::core::directive::ReaderFocusContext>,
 }
 
 #[tauri::command]

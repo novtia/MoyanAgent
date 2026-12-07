@@ -54,6 +54,7 @@ import { askUserActiveReady } from "./askUser";
 import { ComposerAskUserBar } from "./ComposerAskUserBar";
 import { ComposerErrorBanner } from "./ComposerErrorBanner";
 import { ComposerFileTree } from "./ComposerFileTree";
+import { RuntimePrefsPopover } from "./RuntimePrefsPopover";
 import { READER_FILE_DRAG_TYPE } from "../../utils/readerDrag";
 import { ATELIER_DRAG_TYPE } from "./rightPanel/gallery";
 import { useMobileShell } from "../../hooks/useMobileShell";
@@ -1121,6 +1122,7 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
 
         <div className="composer-bar">
           <div className="composer-bar-left">
+            <RuntimePrefsPopover />
             {!!session?.project_id && (
               <div className="composer-mode-wrap" ref={modeRef}>
                 <button

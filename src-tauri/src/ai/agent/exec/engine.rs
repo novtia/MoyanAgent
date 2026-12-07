@@ -145,6 +145,23 @@ pub fn agent_loop_max_retries() -> u32 {
     AGENT_LOOP_MAX_RETRIES.load(Ordering::Relaxed)
 }
 
+/// Live global threshold for consecutive identical-tool failures before
+/// injecting a mid-conversation anti-loop corrective system directive.
+/// `0` disables automatic anti-loop injection.
+static ANTI_LOOP_MAX_FAILURES: AtomicU32 =
+    AtomicU32::new(crate::data::settings::DEFAULT_ANTI_LOOP_MAX_FAILURES);
+
+/// Update the live anti-loop failure threshold from Settings.
+pub fn set_anti_loop_max_failures(max_failures: u32) {
+    let clamped = max_failures.min(crate::data::settings::MAX_ANTI_LOOP_MAX_FAILURES);
+    ANTI_LOOP_MAX_FAILURES.store(clamped, Ordering::Relaxed);
+}
+
+/// Current live anti-loop consecutive failure threshold.
+pub fn anti_loop_max_failures() -> u32 {
+    ANTI_LOOP_MAX_FAILURES.load(Ordering::Relaxed)
+}
+
 /// Exponential backoff for 429 / rate-limit retries inside the agent loop:
 /// 2s, 4s, 8s, 16s, 30s, 30s, …
 fn rate_limit_retry_delay(retry_attempt: u32) -> std::time::Duration {
@@ -255,6 +272,8 @@ impl QueryEngine for ProviderQueryEngine {
             let mut turn_count: u32 = 0;
             let mut todo_nudges: u32 = 0;
             let mut premature_todo_stop = false;
+            let mut last_failed_tool: Option<String> = None;
+            let mut consecutive_tool_failures: u32 = 0;
             // Host-facing slot for a window read out of an upstream rejection.
             // Success paths never populate it after compaction was removed;
             // generation still recovers the value from the error report.
@@ -602,16 +621,51 @@ impl QueryEngine for ProviderQueryEngine {
                         );
                     }
 
+                    let result_is_error = result.is_error;
+                    let result_is_cancelled = result
+                        .content
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        == Some("generation cancelled");
                     let result_event = MessageEvent::ToolResult {
                         id: req.id.clone(),
                         tool: req.tool_name.clone(),
                         output: result.content,
-                        is_error: result.is_error,
+                        is_error: result_is_error,
                         effects: result.effects,
                     };
                     fire_tool_event(&on_tool_event, &result_event);
                     events.push(result_event);
                     tool_call_count += 1;
+
+                    if result_is_error && !result_is_cancelled {
+                        if last_failed_tool.as_deref() == Some(req.tool_name.as_str()) {
+                            consecutive_tool_failures += 1;
+                        } else {
+                            last_failed_tool = Some(req.tool_name.clone());
+                            consecutive_tool_failures = 1;
+                        }
+                        let anti_loop_limit = anti_loop_max_failures();
+                        if anti_loop_limit > 0 && consecutive_tool_failures >= anti_loop_limit {
+                            // Remove any previous one-shot LoopCorrection before pushing a fresh one.
+                            chat.mid_system_directives.retain(|d| {
+                                !matches!(
+                                    d.kind,
+                                    crate::ai::agent::core::directive::DirectiveKind::LoopCorrection { .. }
+                                )
+                            });
+                            chat.mid_system_directives.push(
+                                crate::ai::agent::core::directive::SystemDirective::loop_correction(
+                                    req.tool_name.clone(),
+                                    consecutive_tool_failures,
+                                ),
+                            );
+                            consecutive_tool_failures = 0;
+                        }
+                    } else if !result_is_error {
+                        last_failed_tool = None;
+                        consecutive_tool_failures = 0;
+                    }
                 }
 
                 // Persist this round into tool_chain so the next loop
@@ -1012,6 +1066,40 @@ pub fn inject_attachments_into_history(chat: &mut ChatRequest, attachments: &[At
     // and void the provider's context cache for the whole transcript. Sitting
     // last also puts them closest to the prompt they relate to.
     chat.history.append(&mut injected);
+}
+
+/// Resolve `@skill:{"id":…}` cites in the user prompt and inject skill bodies
+/// as cache-friendly mid-conversation [`SystemDirective::lazy_skill`] directives,
+/// deduplicating against `loaded_skill_ids` so previously loaded skills are not
+/// redundantly re-sent.
+pub fn inject_lazy_skill_directives(
+    app: &tauri::AppHandle,
+    chat: &mut ChatRequest,
+    prompt: &str,
+    enabled_skill_ids: &[String],
+    loaded_skill_ids: &mut Vec<String>,
+) -> Vec<String> {
+    let Ok(resolved) =
+        crate::data::skills::resolve_invoked_from_prompt(app, prompt, enabled_skill_ids)
+    else {
+        return Vec::new();
+    };
+    let mut newly_loaded = Vec::new();
+    for (name, body) in resolved {
+        if loaded_skill_ids.iter().any(|id| id == &name) {
+            continue;
+        }
+        chat.mid_system_directives.push(
+            crate::ai::agent::core::directive::SystemDirective::lazy_skill(
+                name.clone(),
+                name.clone(),
+                body,
+            ),
+        );
+        loaded_skill_ids.push(name.clone());
+        newly_loaded.push(name);
+    }
+    newly_loaded
 }
 
 /// Resolve `@skill:{"id":…}` cites in the user prompt and inject skill bodies.

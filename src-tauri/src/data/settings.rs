@@ -47,6 +47,8 @@ pub const KEY_READER_PARAGRAPH_SPACING: &str = "reader_paragraph_spacing";
 pub const KEY_HTTP_PROXY_ENABLED: &str = "http_proxy_enabled";
 pub const KEY_HTTP_PROXY_URL: &str = "http_proxy_url";
 pub const KEY_AGENT_LOOP_MAX_RETRIES: &str = "agent_loop_max_retries";
+pub const KEY_ANTI_DRIFT_CONFIG: &str = "anti_drift_config";
+pub const KEY_ANTI_LOOP_MAX_FAILURES: &str = "anti_loop_max_consecutive_failures";
 pub const KEY_NOVELAI: &str = "novelai";
 pub const KEY_REWRITE: &str = "rewrite";
 
@@ -76,6 +78,8 @@ pub const DEFAULT_TITLE_SYSTEM_PROMPT: &str = "\
 pub const DEFAULT_HISTORY_TURNS: i64 = 10;
 pub const DEFAULT_AGENT_LOOP_MAX_RETRIES: i64 = 3;
 pub const MAX_AGENT_LOOP_MAX_RETRIES: i64 = 20;
+pub const DEFAULT_ANTI_LOOP_MAX_FAILURES: u32 = 3;
+pub const MAX_ANTI_LOOP_MAX_FAILURES: u32 = 12;
 pub const DEFAULT_AUTO_BACKUP_CHAT_INTERVAL_MINUTES: i64 = 30;
 pub const DEFAULT_AUTO_BACKUP_CONFIG_KEEP: i64 = 14;
 pub const DEFAULT_AUTO_BACKUP_CHAT_KEEP: i64 = 48;
@@ -540,6 +544,13 @@ pub struct Settings {
     /// 0 disables agent-loop retries.
     #[serde(default = "default_agent_loop_max_retries")]
     pub agent_loop_max_retries: i64,
+    /// Global defaults for long-conversation anti-drift / instruction refresh.
+    #[serde(default)]
+    pub anti_drift: crate::ai::agent::core::directive::AntiDriftConfig,
+    /// Consecutive failures of the same tool before injecting an anti-loop
+    /// corrective system directive (0 disables anti-loop injection).
+    #[serde(default = "default_anti_loop_max_failures")]
+    pub anti_loop_max_consecutive_failures: u32,
     /// NovelAI image-generation tool credentials and default parameters.
     #[serde(default)]
     pub novelai: crate::ai::nai::NovelAiSettings,
@@ -550,6 +561,10 @@ pub struct Settings {
 
 fn default_web_search_enabled() -> bool {
     true
+}
+
+fn default_anti_loop_max_failures() -> u32 {
+    DEFAULT_ANTI_LOOP_MAX_FAILURES
 }
 
 fn default_reader_format_enabled() -> bool {
@@ -629,6 +644,8 @@ impl Default for Settings {
             http_proxy_enabled: false,
             http_proxy_url: String::new(),
             agent_loop_max_retries: default_agent_loop_max_retries(),
+            anti_drift: Default::default(),
+            anti_loop_max_consecutive_failures: default_anti_loop_max_failures(),
             novelai: crate::ai::nai::NovelAiSettings::default(),
             rewrite: crate::ai::rewrite_config::RewriteSettings::default(),
         }
@@ -738,6 +755,10 @@ pub struct SettingsPatch {
     pub http_proxy_url: Option<String>,
     #[serde(default)]
     pub agent_loop_max_retries: Option<i64>,
+    #[serde(default)]
+    pub anti_drift: Option<crate::ai::agent::core::directive::AntiDriftConfig>,
+    #[serde(default)]
+    pub anti_loop_max_consecutive_failures: Option<u32>,
     #[serde(default)]
     pub novelai: Option<crate::ai::nai::NovelAiSettings>,
     #[serde(default)]
@@ -868,6 +889,19 @@ pub fn read(conn: &DbConn) -> AppResult<Settings> {
             KEY_AGENT_LOOP_MAX_RETRIES => {
                 if let Some(n) = parse_optional_i64(&v) {
                     s.agent_loop_max_retries = n.clamp(0, MAX_AGENT_LOOP_MAX_RETRIES);
+                }
+            }
+            KEY_ANTI_DRIFT_CONFIG => {
+                if let Ok(cfg) = serde_json::from_str::<
+                    crate::ai::agent::core::directive::AntiDriftConfig,
+                >(&v)
+                {
+                    s.anti_drift = cfg.normalized();
+                }
+            }
+            KEY_ANTI_LOOP_MAX_FAILURES => {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    s.anti_loop_max_consecutive_failures = n.min(MAX_ANTI_LOOP_MAX_FAILURES);
                 }
             }
             KEY_NOVELAI => {
@@ -1399,6 +1433,15 @@ pub fn apply_patch(conn: &DbConn, patch: SettingsPatch) -> AppResult<Settings> {
     if let Some(n) = patch.agent_loop_max_retries {
         let n = n.clamp(0, MAX_AGENT_LOOP_MAX_RETRIES);
         write_kv(conn, KEY_AGENT_LOOP_MAX_RETRIES, &n.to_string())?;
+    }
+    if let Some(v) = patch.anti_drift {
+        let cleaned = v.normalized();
+        let json = serde_json::to_string(&cleaned).map_err(|e| AppError::Invalid(e.to_string()))?;
+        write_kv(conn, KEY_ANTI_DRIFT_CONFIG, &json)?;
+    }
+    if let Some(n) = patch.anti_loop_max_consecutive_failures {
+        let n = n.min(MAX_ANTI_LOOP_MAX_FAILURES);
+        write_kv(conn, KEY_ANTI_LOOP_MAX_FAILURES, &n.to_string())?;
     }
     if let Some(v) = patch.novelai {
         let cleaned = crate::ai::nai::normalize_settings(v);

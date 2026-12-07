@@ -728,6 +728,7 @@ mod tests {
             todo_snapshot: None,
             route_providers: Vec::new(),
             forced_tools: Vec::new(),
+            mid_system_directives: Vec::new(),
         }
     }
 

@@ -9,6 +9,7 @@ import { Composer } from "./Composer";
 import { EmptyChat } from "./EmptyChat";
 import { RightPanel } from "./rightPanel";
 import { ChatFontPanel } from "./ChatFontPanel";
+import { AntiDriftPopover } from "./AntiDriftPopover";
 import { ChatSessionBreadcrumb } from "./ChatSessionBreadcrumb";
 import type { AttachmentDraft, ImageRefAbs } from "../../types";
 import { useChatFind } from "../../store/chatFind";
@@ -185,6 +186,7 @@ export function ChatView({
           </div>
           <span className="chat-topbar-session">{title}</span>
           <div className="chat-topbar-right">
+            <AntiDriftPopover />
             <div className="chat-topbar-font" ref={fontRef}>
               <button
                 type="button"

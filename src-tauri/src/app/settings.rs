@@ -26,6 +26,9 @@ pub fn update_settings(
     crate::ai::agent::exec::engine::set_agent_loop_max_retries(
         updated.agent_loop_max_retries.max(0) as u32,
     );
+    crate::ai::agent::exec::engine::set_anti_loop_max_failures(
+        updated.anti_loop_max_consecutive_failures,
+    );
     crate::ai::http_proxy::set_from_settings(&updated);
     super::agents::sync_agent_registry(&state.agent_registry, &conn)?;
     Ok(updated)

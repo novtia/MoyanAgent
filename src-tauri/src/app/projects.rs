@@ -159,3 +159,20 @@ pub fn set_project_agent_chain(
     let conn = state.conn()?;
     project::set_agent_chain(&conn, &args.id, &args.chain)
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateProjectAntiDriftArgs {
+    pub(crate) id: String,
+    pub(crate) config: Option<crate::ai::agent::core::directive::AntiDriftConfig>,
+}
+
+#[tauri::command]
+pub fn update_project_anti_drift(
+    state: tauri::State<Arc<AppState>>,
+    args: UpdateProjectAntiDriftArgs,
+) -> Result<project::Project, AppError> {
+    let conn = state.conn()?;
+    project::update_anti_drift(&conn, &args.id, args.config.as_ref())?;
+    project::get(&conn, &args.id)
+}

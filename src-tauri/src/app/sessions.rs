@@ -418,3 +418,92 @@ pub fn set_session_agent_chain(
     let conn = state.conn()?;
     session::set_agent_chain(&conn, &args.id, &args.chain)
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetSessionWorkflowPhaseArgs {
+    pub(crate) id: String,
+    pub(crate) phase: Option<crate::ai::agent::core::directive::WorkflowPhase>,
+}
+
+#[tauri::command]
+pub fn set_session_workflow_phase(
+    state: tauri::State<Arc<AppState>>,
+    args: SetSessionWorkflowPhaseArgs,
+) -> Result<session::Session, AppError> {
+    let conn = state.conn()?;
+    let mut sess = session::get(&conn, &args.id)?;
+    sess.runtime_state.workflow_phase = args.phase;
+    session::update_runtime_state(&conn, &args.id, &sess.runtime_state)?;
+    session::get(&conn, &args.id)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetSessionPersonaArgs {
+    pub(crate) id: String,
+    pub(crate) persona_id: Option<String>,
+}
+
+#[tauri::command]
+pub fn set_session_persona(
+    state: tauri::State<Arc<AppState>>,
+    args: SetSessionPersonaArgs,
+) -> Result<session::Session, AppError> {
+    let conn = state.conn()?;
+    let mut sess = session::get(&conn, &args.id)?;
+    sess.runtime_state.active_persona_id = args
+        .persona_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    session::update_runtime_state(&conn, &args.id, &sess.runtime_state)?;
+    session::get(&conn, &args.id)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateSessionRuntimePrefsArgs {
+    pub(crate) id: String,
+    pub(crate) prefs: crate::ai::agent::core::directive::SessionRuntimePrefs,
+}
+
+#[tauri::command]
+pub fn update_session_runtime_prefs(
+    state: tauri::State<Arc<AppState>>,
+    args: UpdateSessionRuntimePrefsArgs,
+) -> Result<session::Session, AppError> {
+    let conn = state.conn()?;
+    let mut sess = session::get(&conn, &args.id)?;
+    sess.runtime_state.prefs = args.prefs;
+    session::update_runtime_state(&conn, &args.id, &sess.runtime_state)?;
+    session::get(&conn, &args.id)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateSessionAntiDriftArgs {
+    pub(crate) id: String,
+    pub(crate) config: Option<crate::ai::agent::core::directive::AntiDriftConfig>,
+}
+
+#[tauri::command]
+pub fn update_session_anti_drift(
+    state: tauri::State<Arc<AppState>>,
+    args: UpdateSessionAntiDriftArgs,
+) -> Result<session::Session, AppError> {
+    let conn = state.conn()?;
+    session::update_anti_drift(&conn, &args.id, args.config.as_ref())?;
+    session::get(&conn, &args.id)
+}
+
+#[tauri::command]
+pub fn trigger_session_anti_drift_refresh(
+    state: tauri::State<Arc<AppState>>,
+    id: String,
+) -> Result<session::Session, AppError> {
+    let conn = state.conn()?;
+    let mut sess = session::get(&conn, &id)?;
+    sess.runtime_state.force_next_refresh = true;
+    session::update_runtime_state(&conn, &id, &sess.runtime_state)?;
+    session::get(&conn, &id)
+}

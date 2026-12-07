@@ -12,6 +12,11 @@ import {
 import type { AppInfo } from "../types";
 import { BackupCards } from "./BackupCards";
 import { PathRow } from "./PathRow";
+import {
+  AntiDriftEditorFields,
+  DEFAULT_ANTI_DRIFT_CONFIG,
+} from "./AntiDriftEditorFields";
+import type { AntiDriftConfig } from "../../../types";
 
 const SAVE_DEBOUNCE_MS = 500;
 
@@ -85,12 +90,20 @@ export function SystemSection() {
   const [agentLoopMaxRetries, setAgentLoopMaxRetries] = useState(
     String(settings?.agent_loop_max_retries ?? 3),
   );
+  const [antiLoopFailures, setAntiLoopFailures] = useState(
+    String(settings?.anti_loop_max_consecutive_failures ?? 3),
+  );
+  const [antiDriftDraft, setAntiDriftDraft] = useState<AntiDriftConfig>(
+    settings?.anti_drift ?? DEFAULT_ANTI_DRIFT_CONFIG,
+  );
   const [proxyUrl, setProxyUrl] = useState(settings?.http_proxy_url ?? "");
   const [proxyError, setProxyError] = useState<string | null>(null);
   const maxResultsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const agentLoopRetriesTimer = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
+  const antiLoopTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const antiDriftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const proxyUrlTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -102,6 +115,16 @@ export function SystemSection() {
   }, [settings?.agent_loop_max_retries]);
 
   useEffect(() => {
+    setAntiLoopFailures(String(settings?.anti_loop_max_consecutive_failures ?? 3));
+  }, [settings?.anti_loop_max_consecutive_failures]);
+
+  useEffect(() => {
+    if (settings?.anti_drift) {
+      setAntiDriftDraft(settings.anti_drift);
+    }
+  }, [settings?.anti_drift]);
+
+  useEffect(() => {
     setProxyUrl(settings?.http_proxy_url ?? "");
   }, [settings?.http_proxy_url]);
 
@@ -111,10 +134,31 @@ export function SystemSection() {
       if (agentLoopRetriesTimer.current) {
         clearTimeout(agentLoopRetriesTimer.current);
       }
+      if (antiLoopTimer.current) clearTimeout(antiLoopTimer.current);
+      if (antiDriftTimer.current) clearTimeout(antiDriftTimer.current);
       if (proxyUrlTimer.current) clearTimeout(proxyUrlTimer.current);
     },
     [],
   );
+
+  const onAntiDriftChange = (next: AntiDriftConfig) => {
+    setAntiDriftDraft(next);
+    if (antiDriftTimer.current) clearTimeout(antiDriftTimer.current);
+    antiDriftTimer.current = setTimeout(() => {
+      void update({ anti_drift: next });
+    }, SAVE_DEBOUNCE_MS);
+  };
+
+  const onAntiLoopChange = (value: string) => {
+    setAntiLoopFailures(value);
+    const n = Number.parseInt(value, 10);
+    if (!Number.isFinite(n) || n < 0) return;
+    const clamped = Math.min(n, 12);
+    if (antiLoopTimer.current) clearTimeout(antiLoopTimer.current);
+    antiLoopTimer.current = setTimeout(() => {
+      void update({ anti_loop_max_consecutive_failures: clamped });
+    }, SAVE_DEBOUNCE_MS);
+  };
 
   const onMaxResultsChange = (value: string) => {
     setMaxResults(value);
@@ -326,6 +370,39 @@ export function SystemSection() {
             >
               <span className="settings-toggle-thumb" />
             </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="settings-card">
+        <div className="settings-block">
+          <div className="settings-block-head" style={{ marginBottom: 12 }}>
+            <div className="settings-row-title">长对话防指令漂移（全局默认）</div>
+            <div className="settings-row-desc">
+              在长对话中按轮次或上下文阈值中途加固核心指令，不修改顶部系统提示词，保持前缀缓存命中。各项目与会话可单独覆盖。
+            </div>
+          </div>
+          <AntiDriftEditorFields
+            value={antiDriftDraft}
+            onChange={onAntiDriftChange}
+          />
+        </div>
+        <div className="settings-row">
+          <div className="settings-row-main">
+            <div className="settings-row-title">防死循环连续失败纠偏阈值</div>
+            <div className="settings-row-desc">
+              同一工具连续失败达到此次数时，自动中途注入纠偏系统指令（0 为关闭）。
+            </div>
+          </div>
+          <div className="settings-row-control">
+            <input
+              type="number"
+              min={0}
+              max={12}
+              className="settings-input settings-input--compact"
+              value={antiLoopFailures}
+              onChange={(e) => onAntiLoopChange(e.target.value)}
+            />
           </div>
         </div>
       </div>

@@ -15,8 +15,9 @@ pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
 /// 30 makes file snapshots persist at write time; 31 stores OpenRouter
 /// per-model route provider pins; 32 seeds Vertex AI Gemini catalog;
 /// 33 marks Gemini 2.5 Flash as reasoning-capable;
-/// 34 seeds the local llama-server SDK and the rewrite model.
-const SCHEMA_VERSION: i64 = 34;
+/// 34 seeds the local llama-server SDK and the rewrite model;
+/// 35 adds mid-conversation runtime state and anti-drift config columns.
+const SCHEMA_VERSION: i64 = 35;
 
 const MIGRATION_001: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -200,6 +201,28 @@ fn ensure_local_rewrite_catalog(conn: &rusqlite::Connection) -> AppResult<()> {
     Ok(())
 }
 
+fn ensure_mid_system_prompt_schema(conn: &rusqlite::Connection) -> AppResult<()> {
+    if !column_exists(conn, "sessions", "runtime_state_json") {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN runtime_state_json TEXT",
+            params![],
+        )?;
+    }
+    if !column_exists(conn, "sessions", "anti_drift_json") {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN anti_drift_json TEXT",
+            params![],
+        )?;
+    }
+    if !column_exists(conn, "projects", "anti_drift_json") {
+        conn.execute(
+            "ALTER TABLE projects ADD COLUMN anti_drift_json TEXT",
+            params![],
+        )?;
+    }
+    Ok(())
+}
+
 fn run_migrations(conn: &rusqlite::Connection) -> AppResult<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)",
@@ -282,6 +305,14 @@ fn run_migrations(conn: &rusqlite::Connection) -> AppResult<()> {
 
     ensure_local_rewrite_catalog(conn)?;
     if cur < 34 {
+        conn.execute(
+            "INSERT INTO schema_version(version) VALUES (?1)",
+            params![34],
+        )?;
+    }
+
+    ensure_mid_system_prompt_schema(conn)?;
+    if cur < 35 {
         conn.execute(
             "INSERT INTO schema_version(version) VALUES (?1)",
             params![SCHEMA_VERSION],

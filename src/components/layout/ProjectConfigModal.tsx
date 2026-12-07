@@ -7,9 +7,11 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 import { usePePlatform } from "../../hooks/useMobileShell";
 import { useProject } from "../../store/project";
+import { useSettings } from "../../store/settings";
 import type { Project } from "../../types";
 import { sanitizeFsPath } from "../../utils/sanitizePath";
 import { EMPTY_MODEL_PARAMS } from "../settings/llm/modelServices";
+import { DEFAULT_ANTI_DRIFT_CONFIG } from "../settings/system/AntiDriftEditorFields";
 import { ScopeConfigModal } from "./ScopeConfigModal";
 
 interface ProjectConfigModalProps {
@@ -21,8 +23,10 @@ export function ProjectConfigModal({ project, onClose }: ProjectConfigModalProps
   const { t } = useTranslation();
   const isPe = usePePlatform();
   const updateConfig = useProject((s) => s.updateConfig);
+  const updateAntiDrift = useProject((s) => s.updateAntiDrift);
   const updatePath = useProject((s) => s.updatePath);
   const rename = useProject((s) => s.rename);
+  const globalAntiDrift = useSettings((s) => s.settings?.anti_drift) ?? DEFAULT_ANTI_DRIFT_CONFIG;
 
   return (
     <ScopeConfigModal
@@ -61,6 +65,13 @@ export function ProjectConfigModal({ project, onClose }: ProjectConfigModalProps
           : async (path) => {
               await updatePath(project.id, path);
             },
+      }}
+      antiDriftField={{
+        value: project.anti_drift ?? null,
+        inherited: globalAntiDrift,
+        onSave: async (cfg) => {
+          await updateAntiDrift(project.id, cfg);
+        },
       }}
       onSave={async (systemPrompt, historyTurns, llmParams) => {
         await updateConfig(

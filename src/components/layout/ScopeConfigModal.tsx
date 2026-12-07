@@ -5,11 +5,21 @@
  */
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import type { ModelParamSettings } from "../../types";
+import type { AntiDriftConfig, ModelParamSettings } from "../../types";
 import { EMPTY_MODEL_PARAMS } from "../settings/llm/modelServices";
+import {
+  AntiDriftEditorFields,
+  DEFAULT_ANTI_DRIFT_CONFIG,
+} from "../settings/system/AntiDriftEditorFields";
 import { PromptTokenMeta } from "./PromptTokenMeta";
 
-type ConfigSection = "basics" | "prompt" | "model";
+type ConfigSection = "basics" | "prompt" | "model" | "antiDrift";
+
+export interface ScopeConfigAntiDriftField {
+  value: AntiDriftConfig | null;
+  inherited: AntiDriftConfig;
+  onSave: (config: AntiDriftConfig | null) => Promise<void> | void;
+}
 
 export interface ScopeConfigInitial {
   systemPrompt: string;
@@ -54,6 +64,8 @@ interface ScopeConfigModalProps {
   nameField?: ScopeConfigNameField;
   /** 当提供时，显示"基础设置"分区中的工作目录路径编辑 */
   pathField?: ScopeConfigPathField;
+  /** 当提供时，显示"防指令漂移"分区 */
+  antiDriftField?: ScopeConfigAntiDriftField;
   onSave: (
     systemPrompt: string,
     historyTurns: number,
@@ -89,12 +101,32 @@ export function ScopeConfigModal({
   initial,
   nameField,
   pathField,
+  antiDriftField,
   onSave,
   onClose,
 }: ScopeConfigModalProps) {
   const showBasics = !!(nameField || pathField);
-  const sections = showBasics ? [BASICS_SECTION, ...BASE_SECTIONS] : BASE_SECTIONS;
+  const sections = [
+    ...(showBasics ? [BASICS_SECTION] : []),
+    ...BASE_SECTIONS,
+    ...(antiDriftField
+      ? [
+          {
+            id: "antiDrift" as const,
+            label: "防指令漂移",
+            desc: "长对话定时加固",
+            icon: PromptIcon,
+          },
+        ]
+      : []),
+  ];
   const [section, setSection] = useState<ConfigSection>(showBasics ? "basics" : "prompt");
+  const [antiDriftEnabledOverride, setAntiDriftEnabledOverride] = useState(
+    Boolean(antiDriftField?.value),
+  );
+  const [antiDriftDraft, setAntiDriftDraft] = useState<AntiDriftConfig>(
+    antiDriftField?.value ?? antiDriftField?.inherited ?? DEFAULT_ANTI_DRIFT_CONFIG,
+  );
   const [paramsResetKey, setParamsResetKey] = useState(0);
   const [systemPromptDraft, setSystemPromptDraft] = useState(initial.systemPrompt);
   const [historyTurnsDraft, setHistoryTurnsDraft] = useState(String(initial.historyTurns));
@@ -475,6 +507,53 @@ export function ScopeConfigModal({
                   </button>
                 </div>
               </>
+            )}
+
+            {section === "antiDrift" && antiDriftField && (
+              <div className="anti-drift-fields">
+                <div className="anti-drift-seg">
+                  <button
+                    type="button"
+                    className={`anti-drift-seg-btn ${!antiDriftEnabledOverride ? "is-active" : ""}`}
+                    onClick={() => {
+                      setAntiDriftEnabledOverride(false);
+                      setSavedOnce(true);
+                      void Promise.resolve(antiDriftField.onSave(null));
+                    }}
+                  >
+                    跟随全局默认
+                  </button>
+                  <button
+                    type="button"
+                    className={`anti-drift-seg-btn ${antiDriftEnabledOverride ? "is-active" : ""}`}
+                    onClick={() => {
+                      setAntiDriftEnabledOverride(true);
+                      setSavedOnce(true);
+                      void Promise.resolve(antiDriftField.onSave(antiDriftDraft));
+                    }}
+                  >
+                    独立自定义配置
+                  </button>
+                </div>
+                {antiDriftEnabledOverride ? (
+                  <AntiDriftEditorFields
+                    value={antiDriftDraft}
+                    onChange={(next) => {
+                      setAntiDriftDraft(next);
+                      setSavedOnce(true);
+                      void Promise.resolve(antiDriftField.onSave(next));
+                    }}
+                  />
+                ) : (
+                  <div className="anti-drift-hint">
+                    当前跟随上级默认配置（
+                    {antiDriftField.inherited.enabled
+                      ? `每 ${antiDriftField.inherited.intervalTurns} 轮加固`
+                      : "已关闭"}
+                    ）。点击「独立自定义配置」即可为当前范围单独修改防漂移策略与锚点提示词。
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>

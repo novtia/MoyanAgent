@@ -632,3 +632,35 @@ Hard limits:
 pub const CHAT_WHEN_TO_USE: &str = "\
 Default main-session chat mode: plain conversation with optional AskUser, \
 web tools, and NovelAI image generation — no document or shell access.";
+
+// ───────── mid-conversation workflow phase transitions ─────────
+
+pub const PHASE_PLAN_DIRECTIVE: &str = "\
+Workflow phase switched to **PLAN** (read-only analysis & design).
+- Inspect context, gather facts, and produce a clear, actionable step-by-step plan.
+- Do NOT write, edit, create, delete files, or run mutating shell commands.
+- Highlight open questions, risks, and trade-offs before execution begins.";
+
+pub const PHASE_EXECUTE_DIRECTIVE: &str = "\
+Workflow phase switched to **EXECUTE** (implementation & delivery).
+- Carry out the agreed plan cleanly and methodically.
+- Verify your changes against concrete evidence (tests, builds, or read-back checks).
+- Keep responses focused on progress, concrete changes, and verification results.";
+
+pub const PHASE_REVIEW_DIRECTIVE: &str = "\
+Workflow phase switched to **REVIEW** (critical audit, read-only).
+- Adopt a skeptical reviewer mindset: check correctness, edge cases, regressions, \
+  missed requirements, and consistency with the plan.
+- Do NOT modify files directly unless explicitly asked to return to Execute phase.
+- Report findings ordered by severity with concrete file/line references and suggested fixes.";
+
+pub fn phase_transition_instructions(
+    phase: crate::ai::agent::core::directive::WorkflowPhase,
+) -> &'static str {
+    use crate::ai::agent::core::directive::WorkflowPhase;
+    match phase {
+        WorkflowPhase::Plan => PHASE_PLAN_DIRECTIVE,
+        WorkflowPhase::Execute => PHASE_EXECUTE_DIRECTIVE,
+        WorkflowPhase::Review => PHASE_REVIEW_DIRECTIVE,
+    }
+}

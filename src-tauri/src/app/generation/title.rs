@@ -269,6 +269,7 @@ pub(crate) async fn generate_title_with_quick_model(
         todo_snapshot: None,
         route_providers: Vec::new(),
         forced_tools: vec![TITLE_TOOL.to_string()],
+        mid_system_directives: Vec::new(),
     };
 
     let factory = crate::ai::providers::ProviderFactory::default();

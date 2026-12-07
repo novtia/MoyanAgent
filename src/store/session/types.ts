@@ -1,13 +1,16 @@
 import type {
+  AntiDriftConfig,
   AttachmentDraft,
   ChainEntry,
   ImageRefAbs,
   MessageAbs,
   MessageOutlineItem,
   ModelParamSettings,
+  SessionRuntimePrefs,
   SessionSummary,
   SessionWithMessagesAbs,
   AssistantBlock,
+  WorkflowPhase,
 } from "../../types";
 import type { ComposerChatMode } from "../../config/chatMode";
 import type { VideoGenerationMode } from "../../config/videoGeneration";
@@ -187,6 +190,11 @@ export interface SessionStore {
   persistComposerThinking: (sessionId: string) => Promise<void>;
   setChatMode: (mode: ComposerChatMode) => Promise<void>;
   setAgentChain: (chain: ChainEntry[]) => Promise<void>;
+  setWorkflowPhase: (phase: WorkflowPhase | null) => Promise<void>;
+  setPersona: (personaId: string | null) => Promise<void>;
+  updateRuntimePrefs: (prefs: SessionRuntimePrefs) => Promise<void>;
+  updateAntiDrift: (id: string, config: AntiDriftConfig | null) => Promise<void>;
+  triggerAntiDriftRefresh: (id: string) => Promise<void>;
   addAttachments: (files: File[]) => Promise<void>;
   addAttachmentsFromPaths: (paths: string[]) => Promise<void>;
   addAttachmentFromPath: (path: string) => Promise<void>;

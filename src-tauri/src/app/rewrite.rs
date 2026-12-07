@@ -595,6 +595,7 @@ async fn complete_stage(
         todo_snapshot: None,
         route_providers: Vec::new(),
         forced_tools: Vec::new(),
+        mid_system_directives: Vec::new(),
     };
 
     if let Ok(mut gap) = think_gap.lock() {

@@ -180,6 +180,9 @@ pub fn run() {
                     crate::ai::agent::exec::engine::set_agent_loop_max_retries(
                         s.agent_loop_max_retries.max(0) as u32,
                     );
+                    crate::ai::agent::exec::engine::set_anti_loop_max_failures(
+                        s.anti_loop_max_consecutive_failures,
+                    );
                     crate::ai::http_proxy::set_from_settings(&s);
                 }
                 let _ = agents::sync_agent_registry(&registry, &conn);
@@ -247,7 +250,13 @@ pub fn run() {
             sessions::set_session_model,
             sessions::set_session_agent_type,
             sessions::set_session_agent_chain,
+            sessions::set_session_workflow_phase,
+            sessions::set_session_persona,
+            sessions::update_session_runtime_prefs,
+            sessions::update_session_anti_drift,
+            sessions::trigger_session_anti_drift_refresh,
             projects::set_project_agent_chain,
+            projects::update_project_anti_drift,
             sessions::delete_session,
             sessions::load_session,
             sessions::list_message_outline,
