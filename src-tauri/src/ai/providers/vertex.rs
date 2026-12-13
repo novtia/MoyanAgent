@@ -7,7 +7,87 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+/// Per-session sticky Vertex regional endpoint (`(session_id, provider_id) -> entry`).
+///
+/// When a 429 retry rotates a session from e.g. `global` to `us` or `eu`, the
+/// subsequent tool rounds warm a large implicit prefix cache on that region.
+/// Pinning the session to the rotated endpoint keeps the next user turn on the
+/// same region instead of falling back to `global` and suffering a cold cache.
+///
+/// Each entry records the configured `configured_endpoint` (from settings) and
+/// `model` that were active when the rotation happened. If the user later edits
+/// the provider's GCP project ID, region, or URL in settings — or switches the
+/// session's model — the entry is invalidated automatically instead of
+/// overwriting the fresh config with a stale URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StickyVertexEntry {
+    configured_endpoint: String,
+    model: String,
+    sticky_endpoint: String,
+}
+
+fn sticky_vertex_endpoints() -> &'static Mutex<HashMap<(String, String), StickyVertexEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<(String, String), StickyVertexEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn sticky_vertex_endpoint(
+    session_id: &str,
+    provider_id: &str,
+    configured_endpoint: &str,
+    model: &str,
+) -> Option<String> {
+    let mut map = sticky_vertex_endpoints().lock().ok()?;
+    let key = (session_id.to_string(), provider_id.to_string());
+    let matches = map.get(&key).is_some_and(|entry| {
+        entry.configured_endpoint == configured_endpoint && entry.model == model
+    });
+    if matches {
+        map.get(&key).map(|entry| entry.sticky_endpoint.clone())
+    } else {
+        map.remove(&key);
+        None
+    }
+}
+
+pub(crate) fn set_sticky_vertex_endpoint(
+    session_id: &str,
+    provider_id: &str,
+    configured_endpoint: &str,
+    model: &str,
+    sticky_endpoint: &str,
+) {
+    if let Ok(mut map) = sticky_vertex_endpoints().lock() {
+        map.insert(
+            (session_id.to_string(), provider_id.to_string()),
+            StickyVertexEntry {
+                configured_endpoint: configured_endpoint.to_string(),
+                model: model.to_string(),
+                sticky_endpoint: sticky_endpoint.to_string(),
+            },
+        );
+    }
+}
+
+pub(crate) fn clear_sticky_vertex_endpoint(session_id: &str, provider_id: &str) {
+    if let Ok(mut map) = sticky_vertex_endpoints().lock() {
+        map.remove(&(session_id.to_string(), provider_id.to_string()));
+    }
+}
+
+pub(crate) fn clear_sticky_vertex_endpoints_for_session(session_id: &str) {
+    if let Ok(mut map) = sticky_vertex_endpoints().lock() {
+        map.retain(|(sid, _), _| sid != session_id);
+    }
+}
+
+pub(crate) fn clear_all_sticky_vertex_endpoints() {
+    if let Ok(mut map) = sticky_vertex_endpoints().lock() {
+        map.clear();
+    }
+}
 
 use serde::Serialize;
 use serde_json::Value;
@@ -625,5 +705,34 @@ mod tests {
 
         let studio = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent";
         assert_eq!(rotate_vertex_endpoint(studio), None);
+    }
+
+    #[test]
+    fn sticky_vertex_endpoint_invalidates_when_project_region_or_model_changes() {
+        let sid = "test-sticky-invalidation-session";
+        let pid = "vertex";
+        let old_cfg = "https://aiplatform.googleapis.com/v1/projects/old-proj/locations/global/publishers/google/models/{model}:generateContent";
+        let old_us = "https://aiplatform.us.rep.googleapis.com/v1/projects/old-proj/locations/us/publishers/google/models/{model}:generateContent";
+        let new_cfg = "https://aiplatform.googleapis.com/v1/projects/new-proj/locations/global/publishers/google/models/{model}:generateContent";
+
+        set_sticky_vertex_endpoint(sid, pid, old_cfg, "gemini-4-argon", old_us);
+        assert_eq!(
+            sticky_vertex_endpoint(sid, pid, old_cfg, "gemini-4-argon").as_deref(),
+            Some(old_us)
+        );
+
+        // Switching model invalidates the sticky entry.
+        assert_eq!(sticky_vertex_endpoint(sid, pid, old_cfg, "gemini-3-pro"), None);
+
+        // Changing GCP project / configured endpoint invalidates the sticky entry.
+        set_sticky_vertex_endpoint(sid, pid, old_cfg, "gemini-4-argon", old_us);
+        assert_eq!(sticky_vertex_endpoint(sid, pid, new_cfg, "gemini-4-argon"), None);
+        // Evicted entry stays gone even if queried with the old config again.
+        assert_eq!(sticky_vertex_endpoint(sid, pid, old_cfg, "gemini-4-argon"), None);
+
+        // Session-level clear removes all entries for that session.
+        set_sticky_vertex_endpoint(sid, pid, new_cfg, "gemini-4-argon", old_us);
+        clear_sticky_vertex_endpoints_for_session(sid);
+        assert_eq!(sticky_vertex_endpoint(sid, pid, new_cfg, "gemini-4-argon"), None);
     }
 }

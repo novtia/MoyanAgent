@@ -18,8 +18,12 @@ pub fn update_settings(
     state: tauri::State<Arc<AppState>>,
     patch: settings::SettingsPatch,
 ) -> Result<settings::Settings, AppError> {
+    let model_services_changed = patch.model_services.is_some();
     let conn = state.conn()?;
     let updated = settings::apply_patch(&conn, patch)?;
+    if model_services_changed {
+        crate::ai::providers::clear_all_sticky_vertex_endpoints();
+    }
     state.tools.set_global_deny(updated.disabled_tools.clone());
     crate::ai::agent::tools::set_tool_description_overrides(updated.tool_descriptions.clone());
     crate::ai::agent::tools::set_forced_tools(updated.forced_tools.clone());

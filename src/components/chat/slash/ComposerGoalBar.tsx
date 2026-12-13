@@ -94,7 +94,7 @@ export function ComposerGoalBar() {
           <input
             type="text"
             inputMode="numeric"
-            className="composer-goal-count-input"
+            className="field-input field-input--bare composer-goal-count-input"
             value={customInput}
             placeholder="∞"
             aria-label={t("slash.goalMaxLabel")}

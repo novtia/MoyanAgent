@@ -1819,6 +1819,46 @@
   height: 14px;
 }
 
+/* Inline variant embedded directly in chunk group headers (no hover/floating) */
+.reader-diff-actionbar--inline {
+  position: static;
+  top: auto;
+  right: auto;
+  z-index: auto;
+  padding: 0;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.reader-diff-actionbar--inline::before {
+  display: none;
+}
+
+.reader-diff-actionbar--inline .reader-diff-actionbar-nav {
+  padding: 0 2px;
+  margin-right: 0;
+  border-right: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs, 4px);
+  background: var(--bg);
+  height: 22px;
+}
+
+.reader-diff-actionbar--inline .reader-diff-actionbar-arrow {
+  width: 18px;
+  height: 20px;
+}
+
+.reader-diff-actionbar--inline .reader-diff-actionbar-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: var(--radius-xs, 4px);
+}
+
 .reader-diff-actionbar-nav {
   display: flex;
   align-items: center;
@@ -3049,7 +3089,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 5px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--bg-side);
@@ -3200,6 +3241,15 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.reader-chunk-header-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+  flex: 0 1 auto;
 }
 
 .reader-chunk-actions {

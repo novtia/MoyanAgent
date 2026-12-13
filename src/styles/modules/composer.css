@@ -1794,28 +1794,30 @@
 /* ───── slash command popover & /goal control bar ───── */
 .composer-slash-popover {
   position: fixed;
-  z-index: 60;
-  width: min(340px, calc(100vw - 24px));
-  background: var(--panel);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.24));
-  padding: 6px;
+  z-index: 62;
+  width: min(320px, calc(100vw - 32px));
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  animation: popover-expand 0.18s var(--ease-pop);
 }
 
 .composer-slash-header {
-  font-size: 11px;
+  padding: 7px 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--ink-mute);
-  padding: 4px 8px 6px;
+  color: var(--ink-soft);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
 }
 
 .composer-slash-item {
-  width: 100%;
+  width: calc(100% - 8px);
+  margin: 4px;
   text-align: left;
   border: 1px solid transparent;
   background: transparent;
@@ -1825,13 +1827,14 @@
   flex-direction: column;
   gap: 3px;
   cursor: pointer;
-  color: var(--ink);
-  transition: background 120ms ease, border-color 120ms ease;
+  font-family: inherit;
+  color: var(--ink-2);
+  transition: background 0.12s, border-color 0.12s;
 }
 
 .composer-slash-item:hover,
 .composer-slash-item.active {
-  background: var(--bg-soft, rgba(127, 127, 127, 0.1));
+  background: var(--bg-soft);
   border-color: var(--line);
 }
 
@@ -1843,22 +1846,23 @@
 }
 
 .composer-slash-name {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  color: var(--accent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink);
 }
 
 .composer-slash-usage {
   font-size: 11px;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: var(--ink-mute);
+  white-space: nowrap;
 }
 
 .composer-slash-desc {
-  font-size: 12px;
-  color: var(--ink-soft, var(--ink-mute));
-  line-height: 1.4;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  line-height: 1.45;
 }
 
 .composer-goal-bar {
@@ -1866,13 +1870,14 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 6px 10px;
+  padding: 5px 8px 5px 10px;
   margin-bottom: 6px;
   border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
   font-size: 12px;
+  line-height: 1.25;
 }
 
 .composer-goal-bar-left {
@@ -1886,44 +1891,60 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--ink-2);
+  white-space: nowrap;
 }
 
 .composer-goal-badge svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   flex-shrink: 0;
+  color: var(--ink-soft);
 }
 
 .composer-goal-error {
-  color: var(--danger, #e5484d);
+  color: var(--rose-500);
   font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .composer-goal-bar-controls {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 .composer-goal-chip {
   height: 24px;
   padding: 0 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   border: 1px solid var(--line);
-  background: var(--panel);
-  color: var(--ink-soft, var(--ink-mute));
+  background: var(--bg);
+  color: var(--ink-soft);
+  font-family: inherit;
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.composer-goal-chip:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
 }
 
 .composer-goal-chip.active {
-  background: var(--accent);
+  background: var(--bg);
   border-color: var(--accent);
-  color: var(--accent-ink, #fff);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .composer-goal-count-wrap {
@@ -1932,41 +1953,75 @@
   gap: 4px;
   height: 24px;
   padding: 0 7px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   border: 1px solid var(--line);
-  background: var(--panel);
+  background: var(--bg);
   color: var(--ink-mute);
   font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 0.12s;
 }
 
-.composer-goal-count-input {
-  width: 40px;
+.composer-goal-count-wrap:focus-within {
+  border-color: var(--accent);
+}
+
+.composer-goal-count-label,
+.composer-goal-count-unit {
+  white-space: nowrap;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.composer-goal-bar .composer-goal-count-wrap input.composer-goal-count-input[type="text"] {
+  width: 32px;
+  min-width: 0;
+  height: 18px;
+  flex: 0 0 auto;
+  padding: 0;
+  margin: 0;
   border: none;
+  border-radius: 0;
   outline: none;
+  box-shadow: none;
   background: transparent;
   color: var(--ink);
   font-size: 12px;
   font-weight: 600;
+  line-height: 18px;
   text-align: center;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.composer-goal-bar .composer-goal-count-wrap input.composer-goal-count-input[type="text"]:hover,
+.composer-goal-bar .composer-goal-count-wrap input.composer-goal-count-input[type="text"]:focus,
+.composer-goal-bar .composer-goal-count-wrap input.composer-goal-count-input[type="text"]:focus-visible {
+  border: none;
+  box-shadow: none;
+  outline: none;
+  background: transparent;
 }
 
 .composer-goal-close {
-  width: 22px;
-  height: 22px;
-  border-radius: 999px;
-  border: none;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
   background: transparent;
   color: var(--ink-mute);
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 
 .composer-goal-close:hover {
-  background: var(--bg-soft, rgba(127, 127, 127, 0.14));
+  background: var(--bg);
+  border-color: var(--line);
   color: var(--ink);
 }

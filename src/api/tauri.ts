@@ -477,6 +477,8 @@ export const api = {
       textBefore?: string;
       textAfter?: string;
       paragraphNumber?: number;
+      pinnedStartLine?: number;
+      pinnedEndLine?: number;
     }>;
     pinnedRanges?: Array<{ startLine: number; endLine: number }> | null;
     prevLineCount?: number | null;
@@ -518,6 +520,15 @@ export const api = {
         } | null;
         hunkIndex: number;
         blockIds: string[];
+        hunks: Array<{
+          blockId: string;
+          blockIds: string[];
+          before: string;
+          after: string;
+          tabStart: number;
+          tabEnd: number;
+          paragraphNumber?: number | null;
+        }>;
       }>;
     }>("compute_reader_chunk_layout", { args }),
 

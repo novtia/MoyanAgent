@@ -2648,9 +2648,9 @@ button.flow-head:disabled {
 
 /* ───── /goal iteration divider & completion card ───── */
 .goal-iteration-chip {
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
-  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
-  color: var(--accent);
+  border-color: var(--line-strong);
+  background: var(--bg-soft);
+  color: var(--ink-2);
 }
 
 .goal-complete-card {
@@ -2660,15 +2660,15 @@ button.flow-head:disabled {
   margin: 8px 0;
   padding: 9px 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid color-mix(in srgb, var(--ok, #2e9e5b) 35%, var(--line));
-  background: color-mix(in srgb, var(--ok, #2e9e5b) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--green-500) 32%, var(--line));
+  background: var(--green-50);
 }
 
 .goal-complete-icon {
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  background: var(--ok, #2e9e5b);
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  background: var(--green-500);
   color: #fff;
   display: inline-flex;
   align-items: center;
@@ -2692,12 +2692,12 @@ button.flow-head:disabled {
 .goal-complete-title {
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--ok, #2e9e5b);
+  color: var(--green-600);
 }
 
 .goal-complete-summary {
   font-size: 12.5px;
-  color: var(--ink-soft, var(--ink));
+  color: var(--ink-soft);
   line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-word;

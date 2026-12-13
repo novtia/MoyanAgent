@@ -129,6 +129,10 @@ pub struct DiffBlockInput {
     #[serde(default)]
     pub text_after: String,
     pub paragraph_number: Option<usize>,
+    #[serde(default)]
+    pub pinned_start_line: Option<usize>,
+    #[serde(default)]
+    pub pinned_end_line: Option<usize>,
 }
 
 fn map_char_range_through_later_edits(
@@ -542,7 +546,7 @@ pub struct PendingDiffLineRangeDto {
     pub after: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HunkSegmentDto {
     pub block_id: String,
@@ -571,6 +575,7 @@ pub struct ChunkDiffInfoDto {
     pub range: Option<PendingDiffLineRangeDto>,
     pub hunk_index: isize,
     pub block_ids: Vec<String>,
+    pub hunks: Vec<HunkSegmentDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -611,13 +616,20 @@ fn compute_layout_inner(args: ComputeReaderLayoutArgs) -> ReaderChunkLayoutDto {
     let tab_norm = normalize_diff_text(&args.text);
 
     // 1. Place pending diff blocks in current tabText
+    let max_line_idx = line_count.saturating_sub(1);
     let line_ranges: Vec<PendingDiffLineRangeDto> = args
         .blocks
         .iter()
         .enumerate()
         .map(|(index, block)| {
-            let (start_line, end_line) =
-                place_pending_block_in_tab(&args.text, &tab_norm, &lines, &args.blocks, index);
+            let (start_line, end_line) = match (block.pinned_start_line, block.pinned_end_line) {
+                (Some(s), Some(e)) => {
+                    let cs = s.min(max_line_idx);
+                    let ce = e.max(cs).min(max_line_idx);
+                    (cs, ce)
+                }
+                _ => place_pending_block_in_tab(&args.text, &tab_norm, &lines, &args.blocks, index),
+            };
             PendingDiffLineRangeDto {
                 block_id: block.id.clone(),
                 start_line,
@@ -803,7 +815,15 @@ fn compute_layout_inner(args: ComputeReaderLayoutArgs) -> ReaderChunkLayoutDto {
     for c in &chunks {
         let matching: Vec<&HunkSegmentDto> = hunks
             .iter()
-            .filter(|h| h.tab_start >= c.start_line && h.tab_end <= c.end_line)
+            .filter(|h| {
+                (h.tab_start >= c.start_line && h.tab_end <= c.end_line)
+                    || (h.tab_start >= c.start_line
+                        && h.tab_start <= c.end_line
+                        && h.tab_end > c.end_line
+                        && !chunks
+                            .iter()
+                            .any(|other| h.tab_start >= other.start_line && h.tab_end <= other.end_line))
+            })
             .collect();
         if matching.is_empty() {
             continue;
@@ -814,6 +834,7 @@ fn compute_layout_inner(args: ComputeReaderLayoutArgs) -> ReaderChunkLayoutDto {
         let mut pure_deletes: Vec<PureDeleteDto> = Vec::new();
 
         for h in &matching {
+            let eff_end = h.tab_end.min(c.end_line).min(last_line);
             let show_delete = !h.before.trim().is_empty();
             let show_insert = !h.after.is_empty();
             if show_delete && !show_insert {
@@ -825,7 +846,7 @@ fn compute_layout_inner(args: ComputeReaderLayoutArgs) -> ReaderChunkLayoutDto {
                 continue;
             }
             let live_insert = lines
-                .get(h.tab_start..=h.tab_end.min(last_line))
+                .get(h.tab_start..=eff_end)
                 .map(|s| s.join("\n"))
                 .unwrap_or_default();
             let mut chunk_offset_u16 = 0usize;
@@ -879,6 +900,14 @@ fn compute_layout_inner(args: ComputeReaderLayoutArgs) -> ReaderChunkLayoutDto {
             }),
             hunk_index: located.map(|(i, _)| *i as isize).unwrap_or(-1),
             block_ids,
+            hunks: matching
+                .iter()
+                .map(|h| {
+                    let mut cloned = (*h).clone();
+                    cloned.tab_end = cloned.tab_end.min(c.end_line).min(last_line);
+                    cloned
+                })
+                .collect(),
         });
     }
 

@@ -12,7 +12,11 @@ mod grok;
 pub mod model_list;
 pub mod openai;
 mod vertex;
-pub(crate) use vertex::rotate_vertex_endpoint;
+pub(crate) use vertex::{
+    clear_all_sticky_vertex_endpoints, clear_sticky_vertex_endpoint,
+    clear_sticky_vertex_endpoints_for_session, rotate_vertex_endpoint, set_sticky_vertex_endpoint,
+    sticky_vertex_endpoint,
+};
 pub(crate) mod vertex_batch;
 
 use crate::ai::chat::{ChatRequest, GenerateResponse, TextDeltaCallback};

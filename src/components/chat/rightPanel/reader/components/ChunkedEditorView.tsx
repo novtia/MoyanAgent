@@ -22,15 +22,15 @@ import {
 } from "../../../../../store/readerRewrite";
 import { useSettings } from "../../../../../store/settings";
 import { findInText, resolveFindScrollIndex, type TextRange } from "../../../../../utils/readerFind";
-import type {
-  InlineWordDiffResult,
-  PendingDiffLineRange,
+import {
+  buildInlineWordDiff,
+  type InlineWordDiffResult,
+  type PendingDiffLineRange,
 } from "../../../../../utils/inlineDiff";
 import {
   buildChunksFromRanges,
   splitDocumentLines,
   splitLinesIntoParagraphChunks,
-  type ReaderParagraphChunk,
 } from "../../../../../utils/readerChunks";
 import {
   flushReaderProgress,
@@ -41,7 +41,6 @@ import {
   rememberReaderViewport,
 } from "../../../../../utils/readerViewport";
 import { DEFAULT_REWRITE_SETTINGS } from "../../../../settings/rewrite/RewriteSection";
-import { DIFF_BAR_HIDE_MS } from "../constants";
 import { estimateLineHeight, useLayoutMetrics } from "../hooks/useLayoutMetrics";
 import { ReaderCodeMirror } from "../ReaderCodeMirror";
 import { ReaderDiffActionBar } from "../ReaderDiffActionBar";
@@ -98,12 +97,147 @@ export interface ChunkRewriteTarget {
   endLine: number;
 }
 
+interface ChunkHunkSegment {
+  blockId: string;
+  blockIds: string[];
+  before: string;
+  after: string;
+  tabStart: number;
+  tabEnd: number;
+}
+
 interface ChunkGroupDiffInfo {
   inlineDiff: InlineWordDiffResult;
   pureDeletes: Array<{ blockId: string; before: string; tabStart: number }>;
   range: PendingDiffLineRange | null;
   hunkIndex: number;
   blockIds: string[];
+  hunks: ChunkHunkSegment[];
+}
+
+function adjustLineSpanForEdit(
+  rStart: number,
+  rEnd: number,
+  chunkStart: number,
+  chunkEnd: number,
+  delta: number,
+  changeFirst: number,
+  changeLast: number,
+): { startLine: number; endLine: number } {
+  if (rEnd < chunkStart) {
+    return { startLine: rStart, endLine: rEnd };
+  }
+  if (rStart > chunkEnd) {
+    return {
+      startLine: Math.max(0, rStart + delta),
+      endLine: Math.max(0, rEnd + delta),
+    };
+  }
+  const newChunkEnd = Math.max(chunkStart, chunkEnd + delta);
+  if (delta === 0) {
+    return {
+      startLine: Math.min(Math.max(rStart, chunkStart), newChunkEnd),
+      endLine: Math.min(Math.max(rEnd, rStart), newChunkEnd),
+    };
+  }
+  let nextStart = rStart;
+  let nextEnd = rEnd;
+  if (changeLast < rStart) {
+    nextStart = rStart + delta;
+    nextEnd = rEnd + delta;
+  } else if (changeFirst <= rEnd) {
+    nextEnd = Math.max(nextStart, rEnd + delta);
+  }
+  nextStart = Math.min(Math.max(nextStart, chunkStart), newChunkEnd);
+  nextEnd = Math.min(Math.max(nextEnd, nextStart), newChunkEnd);
+  return { startLine: nextStart, endLine: nextEnd };
+}
+
+function recomputeChunkDiffForEdit(
+  info: ChunkGroupDiffInfo,
+  chunkStart: number,
+  oldChunkEnd: number,
+  nextLines: string[],
+  delta: number,
+  changeFirst: number,
+  changeLast: number,
+): ChunkGroupDiffInfo {
+  const newChunkEnd = Math.max(chunkStart, oldChunkEnd + delta);
+  const lastLine = Math.max(0, nextLines.length - 1);
+  const clampedChunkEnd = Math.min(newChunkEnd, lastLine);
+
+  const nextHunks: ChunkHunkSegment[] = info.hunks.map((h) => {
+    const adj = adjustLineSpanForEdit(
+      h.tabStart,
+      h.tabEnd,
+      chunkStart,
+      oldChunkEnd,
+      delta,
+      changeFirst,
+      changeLast,
+    );
+    return {
+      ...h,
+      tabStart: adj.startLine,
+      tabEnd: Math.min(adj.endLine, clampedChunkEnd),
+    };
+  });
+
+  const added: InlineWordDiffResult["added"] = [];
+  const removed: InlineWordDiffResult["removed"] = [];
+  const pureDeletes: ChunkGroupDiffInfo["pureDeletes"] = [];
+
+  for (const h of nextHunks) {
+    const showDelete = !!h.before.trim();
+    const showInsert = !!h.after;
+    if (showDelete && !showInsert) {
+      pureDeletes.push({
+        blockId: h.blockId,
+        before: h.before,
+        tabStart: h.tabStart,
+      });
+      continue;
+    }
+    const liveInsert = nextLines.slice(h.tabStart, h.tabEnd + 1).join("\n");
+    let chunkOffset = 0;
+    for (let i = chunkStart; i < h.tabStart; i += 1) {
+      chunkOffset += (nextLines[i]?.length ?? 0) + 1;
+    }
+    if (showDelete && showInsert) {
+      const part = buildInlineWordDiff(h.before, liveInsert);
+      for (const a of part.added) {
+        added.push({ from: a.from + chunkOffset, to: a.to + chunkOffset });
+      }
+      for (const r of part.removed) {
+        removed.push({ pos: r.pos + chunkOffset, text: r.text });
+      }
+    } else {
+      added.push({ from: chunkOffset, to: chunkOffset + liveInsert.length });
+    }
+  }
+
+  const nextRange = info.range
+    ? (() => {
+        const adj = adjustLineSpanForEdit(
+          info.range.startLine,
+          info.range.endLine,
+          chunkStart,
+          oldChunkEnd,
+          delta,
+          changeFirst,
+          changeLast,
+        );
+        return { ...info.range, startLine: adj.startLine, endLine: adj.endLine };
+      })()
+    : null;
+
+  return {
+    ...info,
+    inlineDiff: { added, removed },
+    pureDeletes,
+    range: nextRange,
+    hunks: nextHunks,
+  };
 }
 
 interface ChunkGroupItemProps {
@@ -115,7 +249,6 @@ interface ChunkGroupItemProps {
   findRanges: TextRange[];
   findActiveIndex: number;
   diffInfo: ChunkGroupDiffInfo | null;
-  showBar: boolean;
   hunkTotal: number;
   selected: boolean;
   chunkStatus: RewriteItemStatus | null;
@@ -126,9 +259,7 @@ interface ChunkGroupItemProps {
   onInspectChunk?: (chunkId: string) => void;
   onChunkChange: (chunkIndex: number, startLine: number, endLine: number, value: string) => void;
   onFocusChange: (chunkIndex: number, focused: boolean) => void;
-  onShowBar: (chunkIdx: number, hunkIdx: number) => void;
-  onScheduleHideBar: () => void;
-  onNavigateHunk: (direction: -1 | 1) => void;
+  onNavigateHunk: (direction: -1 | 1, fromHunkIndex: number, currentBlockIds: string[]) => void;
   registerHunkRef: (blockIds: string[], el: HTMLElement | null) => void;
 }
 
@@ -169,7 +300,6 @@ const ChunkGroupItem = memo(
     findRanges,
     findActiveIndex,
     diffInfo,
-    showBar,
     hunkTotal,
     selected,
     chunkStatus,
@@ -180,8 +310,6 @@ const ChunkGroupItem = memo(
     onInspectChunk,
     onChunkChange,
     onFocusChange,
-    onShowBar,
-    onScheduleHideBar,
     onNavigateHunk,
     registerHunkRef,
   }: ChunkGroupItemProps) {
@@ -191,6 +319,8 @@ const ChunkGroupItem = memo(
     const rangeText = pFrom === pTo ? `P${pFrom}` : `P${pFrom}–P${pTo}`;
     const blockIds = diffInfo?.blockIds;
     const isBusy = chunkStatus === "running" || chunkStatus === "queued";
+    const showDiffBar =
+      diffInfo != null && diffInfo.range != null && diffInfo.hunkIndex >= 0;
 
     const statusBadge =
       chunkStatus === "running"
@@ -218,12 +348,6 @@ const ChunkGroupItem = memo(
         data-chunk-id={chunkId}
         data-seg-start={chunk.startLine}
         data-seg-end={chunk.endLine}
-        onMouseEnter={() => {
-          if (diffInfo) onShowBar(chunk.index, diffInfo.hunkIndex);
-        }}
-        onMouseLeave={() => {
-          if (diffInfo) onScheduleHideBar();
-        }}
       >
         <div className="reader-chunk-header">
           <div className="reader-chunk-header-left">
@@ -268,40 +392,57 @@ const ChunkGroupItem = memo(
               </button>
             )}
           </div>
-          {hasRewriteHandler && onRewriteChunk && (
-            <div className="reader-chunk-actions">
-              <button
-                type="button"
-                className="reader-chunk-btn"
-                disabled={isBusy || !chunk.text.trim()}
-                onClick={() =>
-                  onRewriteChunk("rewrite", {
-                    id: chunkId,
-                    index: chunk.index,
-                    text: chunk.text,
-                    startLine: chunk.startLine,
-                    endLine: chunk.endLine,
-                  })
-                }
-              >
-                {t("reader.chunkRewrite")}
-              </button>
-              <button
-                type="button"
-                className="reader-chunk-btn"
-                disabled={isBusy || !chunk.text.trim()}
-                onClick={() =>
-                  onRewriteChunk("expand", {
-                    id: chunkId,
-                    index: chunk.index,
-                    text: chunk.text,
-                    startLine: chunk.startLine,
-                    endLine: chunk.endLine,
-                  })
-                }
-              >
-                {t("reader.chunkExpand")}
-              </button>
+          {(showDiffBar || (hasRewriteHandler && onRewriteChunk)) && (
+            <div className="reader-chunk-header-right">
+              {showDiffBar && diffInfo && diffInfo.range && (
+                <ReaderDiffActionBar
+                  inline
+                  tab={tab}
+                  range={diffInfo.range}
+                  blockIds={diffInfo.blockIds}
+                  hunkIndex={diffInfo.hunkIndex}
+                  hunkTotal={hunkTotal}
+                  onNavigate={(dir) =>
+                    onNavigateHunk(dir, diffInfo.hunkIndex, diffInfo.blockIds)
+                  }
+                />
+              )}
+              {hasRewriteHandler && onRewriteChunk && (
+                <div className="reader-chunk-actions">
+                  <button
+                    type="button"
+                    className="reader-chunk-btn"
+                    disabled={isBusy || !chunk.text.trim()}
+                    onClick={() =>
+                      onRewriteChunk("rewrite", {
+                        id: chunkId,
+                        index: chunk.index,
+                        text: chunk.text,
+                        startLine: chunk.startLine,
+                        endLine: chunk.endLine,
+                      })
+                    }
+                  >
+                    {t("reader.chunkRewrite")}
+                  </button>
+                  <button
+                    type="button"
+                    className="reader-chunk-btn"
+                    disabled={isBusy || !chunk.text.trim()}
+                    onClick={() =>
+                      onRewriteChunk("expand", {
+                        id: chunkId,
+                        index: chunk.index,
+                        text: chunk.text,
+                        startLine: chunk.startLine,
+                        endLine: chunk.endLine,
+                      })
+                    }
+                  >
+                    {t("reader.chunkExpand")}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -331,25 +472,13 @@ const ChunkGroupItem = memo(
                   onChunkChange(chunk.index, chunk.startLine, chunk.endLine, value)
                 }
                 onFocusChange={(focused) => onFocusChange(chunk.index, focused)}
-                ariaLabel={`${tab.path} (${rangeText})`}
+                ariaLabel={`${tab.path} (${chunkId})`}
                 findRanges={findRanges}
                 findActiveIndex={findActiveIndex}
               />
             </>
           )}
         </LazyMount>
-        {showBar && diffInfo && diffInfo.range && (
-          <ReaderDiffActionBar
-            tab={tab}
-            range={diffInfo.range}
-            blockIds={diffInfo.blockIds}
-            hunkIndex={diffInfo.hunkIndex}
-            hunkTotal={hunkTotal}
-            onNavigate={onNavigateHunk}
-            onMouseEnter={() => onShowBar(chunk.index, diffInfo.hunkIndex)}
-            onMouseLeave={onScheduleHideBar}
-          />
-        )}
       </section>
     );
   },
@@ -364,7 +493,6 @@ const ChunkGroupItem = memo(
     prev.scrollEl === next.scrollEl &&
     prev.findActiveIndex === next.findActiveIndex &&
     sameFindRanges(prev.findRanges, next.findRanges) &&
-    prev.showBar === next.showBar &&
     prev.hunkTotal === next.hunkTotal &&
     prev.selected === next.selected &&
     prev.chunkStatus === next.chunkStatus &&
@@ -373,10 +501,13 @@ const ChunkGroupItem = memo(
     prev.onToggleSelect === next.onToggleSelect &&
     prev.onRewriteChunk === next.onRewriteChunk &&
     prev.onInspectChunk === next.onInspectChunk &&
+    prev.onNavigateHunk === next.onNavigateHunk &&
     prev.diffInfo?.hunkIndex === next.diffInfo?.hunkIndex &&
+    prev.diffInfo?.range?.blockId === next.diffInfo?.range?.blockId &&
+    (prev.diffInfo?.blockIds.length ?? 0) === (next.diffInfo?.blockIds.length ?? 0) &&
     (prev.diffInfo?.pureDeletes.length ?? 0) === (next.diffInfo?.pureDeletes.length ?? 0) &&
     sameInlineDiff(prev.diffInfo?.inlineDiff, next.diffInfo?.inlineDiff) &&
-    (!next.showBar || prev.tab.pendingDiffs === next.tab.pendingDiffs),
+    (!next.diffInfo || prev.tab.pendingDiffs === next.tab.pendingDiffs),
 );
 
 export function ChunkedEditorView({
@@ -404,8 +535,6 @@ export function ChunkedEditorView({
   const scrollTopRef = useRef(0);
   const hunkRefs = useRef<Map<string, HTMLElement>>(new Map());
   const lastScrolledHunkRef = useRef<number | null>(null);
-  const [hoveredChunkIdx, setHoveredChunkIdx] = useState<number | null>(null);
-  const hideBarTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const metrics = useLayoutMetrics(scrollEl);
 
   const chunkChars = useSettings(
@@ -449,6 +578,10 @@ export function ChunkedEditorView({
     ensureSnapshot(tab.path, tab.text, chunkChars);
   }, [tab.path, ensureSnapshot]);
 
+  const pinnedBlockRangesRef = useRef<Map<string, { startLine: number; endLine: number }>>(
+    new Map(),
+  );
+
   // If an external edit (such as Reject/Undo of a pending diff) changed the line count
   // without going through `onChunkChange` or `adjustChunk`, reconcile strictly against
   // the frozen snapshot without ever re-splitting.
@@ -457,23 +590,59 @@ export function ChunkedEditorView({
     if (snap && snap.lineCount !== textLines.length) {
       const prev =
         prevLinesRef.current.path === tab.path ? prevLinesRef.current.lines : [];
+      if (prev.length === snap.lineCount) {
+        const delta = textLines.length - prev.length;
+        const minLen = Math.min(prev.length, textLines.length);
+        let firstDiff = minLen;
+        for (let i = 0; i < minLen; i += 1) {
+          if (prev[i] !== textLines[i]) {
+            firstDiff = i;
+            break;
+          }
+        }
+        const pinned = pinnedBlockRangesRef.current;
+        for (const [id, r] of Array.from(pinned.entries())) {
+          if (r.startLine > firstDiff) {
+            pinned.set(id, {
+              startLine: Math.max(0, r.startLine + delta),
+              endLine: Math.max(0, r.endLine + delta),
+            });
+          } else if (r.endLine >= firstDiff) {
+            pinned.delete(id);
+          }
+        }
+      } else {
+        pinnedBlockRangesRef.current.clear();
+      }
       reconcileExternalEdit(tab.path, prev, textLines, focusedChunkIdx);
     }
     prevLinesRef.current = { path: tab.path, lines: textLines };
   }, [tab.path, normalizedPath, textLines, focusedChunkIdx, reconcileExternalEdit]);
 
-  const [rustLayout, setRustLayout] = useState<{
+  type RustLayoutState = {
     path: string;
     text: string;
     pendingDiffs: ReaderFileTab["pendingDiffs"];
     rangesKey: string;
     lineRanges: PendingDiffLineRange[];
     diffByChunk: Map<number, ChunkGroupDiffInfo>;
-  } | null>(null);
+  };
+
+  const [rustLayout, setRustLayout] = useState<RustLayoutState | null>(null);
+  const rustLayoutRef = useRef<RustLayoutState | null>(null);
+  rustLayoutRef.current = rustLayout;
 
   useEffect(() => {
     setFocusedChunkIdx(null);
+    pinnedBlockRangesRef.current.clear();
   }, [tab.path]);
+
+  useEffect(() => {
+    const validIds = new Set(tab.pendingDiffs.map((d) => d.id));
+    for (const id of Array.from(pinnedBlockRangesRef.current.keys())) {
+      if (!validIds.has(id)) pinnedBlockRangesRef.current.delete(id);
+    }
+  }, [tab.pendingDiffs]);
 
   // Synchronously derive the active frozen ranges (falling back to a one-time split
   // on the very first render frame before the effect commits the snapshot).
@@ -498,7 +667,18 @@ export function ChunkedEditorView({
   const layoutReqIdRef = useRef(0);
   useEffect(() => {
     if (tab.pendingDiffs.length === 0) {
+      rustLayoutRef.current = null;
       setRustLayout(null);
+      return;
+    }
+    const cur = rustLayoutRef.current;
+    if (
+      cur &&
+      cur.path === tab.path &&
+      cur.text === tab.text &&
+      cur.pendingDiffs === tab.pendingDiffs &&
+      cur.rangesKey === rangesKey
+    ) {
       return;
     }
     const reqId = ++layoutReqIdRef.current;
@@ -508,20 +688,24 @@ export function ChunkedEditorView({
       .computeReaderChunkLayout({
         text: tab.text,
         chunkChars,
-        blocks: tab.pendingDiffs.map((d) => ({
-          id: d.id,
-          before: d.before,
-          after: d.after,
-          textBefore: d.textBefore,
-          textAfter: d.textAfter,
-          paragraphNumber: d.paragraphNumber,
-        })),
+        blocks: tab.pendingDiffs.map((d) => {
+          const pin = pinnedBlockRangesRef.current.get(d.id);
+          return {
+            id: d.id,
+            before: d.before,
+            after: d.after,
+            textBefore: d.textBefore,
+            textAfter: d.textAfter,
+            paragraphNumber: d.paragraphNumber,
+            ...(pin ? { pinnedStartLine: pin.startLine, pinnedEndLine: pin.endLine } : {}),
+          };
+        }),
         pinnedRanges: activeRanges.map((r) => ({
           startLine: r.startLine,
           endLine: r.endLine,
         })),
         prevLineCount: textLines.length,
-        focusedChunkIdx,
+        focusedChunkIdx: null,
       })
       .then((res) => {
         if (layoutReqIdRef.current !== reqId) return;
@@ -531,6 +715,14 @@ export function ChunkedEditorView({
           performance.now() - tLayoutStart,
           { chunksCount: res.chunks.length },
         );
+        for (const lr of res.lineRanges) {
+          if (!pinnedBlockRangesRef.current.has(lr.blockId)) {
+            pinnedBlockRangesRef.current.set(lr.blockId, {
+              startLine: lr.startLine,
+              endLine: lr.endLine,
+            });
+          }
+        }
         const diffByChunk = new Map<number, ChunkGroupDiffInfo>();
         for (const cd of res.chunkDiffs) {
           diffByChunk.set(cd.chunkIndex, {
@@ -539,21 +731,31 @@ export function ChunkedEditorView({
             range: cd.range,
             hunkIndex: cd.hunkIndex,
             blockIds: cd.blockIds,
+            hunks: cd.hunks.map((h) => ({
+              blockId: h.blockId,
+              blockIds: h.blockIds,
+              before: h.before,
+              after: h.after,
+              tabStart: h.tabStart,
+              tabEnd: h.tabEnd,
+            })),
           });
         }
-        setRustLayout({
+        const nextLayout: RustLayoutState = {
           path: tab.path,
           text: tab.text,
           pendingDiffs: tab.pendingDiffs,
           rangesKey,
           lineRanges: res.lineRanges,
           diffByChunk,
-        });
+        };
+        rustLayoutRef.current = nextLayout;
+        setRustLayout(nextLayout);
       })
       .catch(() => {
         // Diff overlay unavailable if IPC fails
       });
-  }, [tab.path, tab.text, tab.pendingDiffs, chunkChars, activeRanges, rangesKey, textLines.length, focusedChunkIdx]);
+  }, [tab.path, tab.text, tab.pendingDiffs, chunkChars, activeRanges, rangesKey, textLines.length]);
 
   const chunks = useMemo(
     () => buildChunksFromRanges(textLines, activeRanges),
@@ -561,30 +763,34 @@ export function ChunkedEditorView({
   );
 
   const lineRanges = useMemo(() => {
-    if (
-      rustLayout &&
-      rustLayout.path === tab.path &&
-      rustLayout.text === tab.text &&
-      rustLayout.pendingDiffs === tab.pendingDiffs &&
-      rustLayout.rangesKey === rangesKey
-    ) {
-      return rustLayout.lineRanges;
+    if (tab.pendingDiffs.length === 0) return [];
+    if (rustLayout && rustLayout.path === tab.path) {
+      if (rustLayout.pendingDiffs === tab.pendingDiffs) {
+        return rustLayout.lineRanges;
+      }
+      const validIds = new Set(tab.pendingDiffs.map((d) => d.id));
+      return rustLayout.lineRanges.filter((r) => validIds.has(r.blockId));
     }
     return [];
-  }, [rustLayout, tab.path, tab.text, tab.pendingDiffs, rangesKey]);
+  }, [rustLayout, tab.path, tab.pendingDiffs]);
 
   const diffByChunk = useMemo(() => {
-    if (
-      rustLayout &&
-      rustLayout.path === tab.path &&
-      rustLayout.text === tab.text &&
-      rustLayout.pendingDiffs === tab.pendingDiffs &&
-      rustLayout.rangesKey === rangesKey
-    ) {
-      return rustLayout.diffByChunk;
+    if (tab.pendingDiffs.length === 0) return new Map<number, ChunkGroupDiffInfo>();
+    if (rustLayout && rustLayout.path === tab.path) {
+      if (rustLayout.pendingDiffs === tab.pendingDiffs) {
+        return rustLayout.diffByChunk;
+      }
+      const validIds = new Set(tab.pendingDiffs.map((d) => d.id));
+      const filtered = new Map<number, ChunkGroupDiffInfo>();
+      for (const [idx, info] of rustLayout.diffByChunk) {
+        if (info.blockIds.some((id) => validIds.has(id))) {
+          filtered.set(idx, info);
+        }
+      }
+      return filtered;
     }
     return new Map<number, ChunkGroupDiffInfo>();
-  }, [rustLayout, tab.path, tab.text, tab.pendingDiffs, rangesKey]);
+  }, [rustLayout, tab.path, tab.pendingDiffs]);
 
   const rewriteByChunkId = useMemo(() => {
     const map = new Map<string, { itemId: string; status: RewriteItemStatus; applied: boolean }>();
@@ -611,15 +817,135 @@ export function ChunkedEditorView({
 
   const onChunkChange = useCallback(
     (chunkIndex: number, startLine: number, endLine: number, value: string) => {
+      const oldChunkLines = textLines.slice(startLine, endLine + 1);
       const newChunkLines = value.split("\n");
-      const delta = newChunkLines.length - (endLine - startLine + 1);
+      const delta = newChunkLines.length - oldChunkLines.length;
       const nextLines = textLines.slice();
       nextLines.splice(startLine, endLine - startLine + 1, ...newChunkLines);
+      const nextText = nextLines.join(eol);
+
+      // Locate the exact line range within this chunk that changed so multi-hunk
+      // chunks adjust each hunk accurately without drift.
+      let prefix = 0;
+      const minLen = Math.min(oldChunkLines.length, newChunkLines.length);
+      while (prefix < minLen && oldChunkLines[prefix] === newChunkLines[prefix]) {
+        prefix += 1;
+      }
+      let suffix = 0;
+      while (
+        suffix < oldChunkLines.length - prefix &&
+        suffix < newChunkLines.length - prefix &&
+        oldChunkLines[oldChunkLines.length - 1 - suffix] ===
+          newChunkLines[newChunkLines.length - 1 - suffix]
+      ) {
+        suffix += 1;
+      }
+      const changeFirst = startLine + prefix;
+      const changeLast = Math.max(changeFirst, endLine - suffix);
+
       adjustChunk(tab.path, chunkIndex, delta, nextLines.length);
+
+      // Update pinned block ranges so edits inside a hunk never lose placement
+      // when `block.after` no longer matches `tab.text` verbatim.
+      const curLayout = rustLayoutRef.current;
+      const pinned = pinnedBlockRangesRef.current;
+      if (curLayout && curLayout.path === tab.path && pinned.size === 0) {
+        for (const lr of curLayout.lineRanges) {
+          pinned.set(lr.blockId, { startLine: lr.startLine, endLine: lr.endLine });
+        }
+      }
+      for (const [id, r] of Array.from(pinned.entries())) {
+        pinned.set(
+          id,
+          adjustLineSpanForEdit(
+            r.startLine,
+            r.endLine,
+            startLine,
+            endLine,
+            delta,
+            changeFirst,
+            changeLast,
+          ),
+        );
+      }
+
+      // Synchronously update only the edited chunk's inline diff (and shift line
+      // numbers on downstream chunks if delta != 0) so there is zero flicker,
+      // zero disappearing diff, and zero redundant Rust IPC while typing.
+      if (
+        curLayout &&
+        curLayout.path === tab.path &&
+        curLayout.pendingDiffs === tab.pendingDiffs
+      ) {
+        const snap = useReaderChunks.getState().byPath[normalizedPath];
+        const nextRangesKey = snap
+          ? snap.ranges.map((r) => `${r.startLine}:${r.endLine}`).join("|")
+          : rangesKey;
+
+        const nextLineRanges = curLayout.lineRanges.map((lr) => {
+          const p = pinned.get(lr.blockId);
+          if (!p) return lr;
+          if (p.startLine === lr.startLine && p.endLine === lr.endLine) return lr;
+          return { ...lr, startLine: p.startLine, endLine: p.endLine };
+        });
+
+        const nextDiffByChunk = new Map<number, ChunkGroupDiffInfo>(curLayout.diffByChunk);
+        const editedDiff = curLayout.diffByChunk.get(chunkIndex);
+        if (editedDiff) {
+          nextDiffByChunk.set(
+            chunkIndex,
+            recomputeChunkDiffForEdit(
+              editedDiff,
+              startLine,
+              endLine,
+              nextLines,
+              delta,
+              changeFirst,
+              changeLast,
+            ),
+          );
+        }
+        if (delta !== 0) {
+          for (const [idx, info] of curLayout.diffByChunk) {
+            if (idx <= chunkIndex) continue;
+            nextDiffByChunk.set(idx, {
+              ...info,
+              pureDeletes: info.pureDeletes.map((d) => ({
+                ...d,
+                tabStart: Math.max(0, d.tabStart + delta),
+              })),
+              range: info.range
+                ? {
+                    ...info.range,
+                    startLine: Math.max(0, info.range.startLine + delta),
+                    endLine: Math.max(0, info.range.endLine + delta),
+                  }
+                : null,
+              hunks: info.hunks.map((h) => ({
+                ...h,
+                tabStart: Math.max(0, h.tabStart + delta),
+                tabEnd: Math.max(0, h.tabEnd + delta),
+              })),
+            });
+          }
+        }
+
+        const nextLayout: RustLayoutState = {
+          path: tab.path,
+          text: nextText,
+          pendingDiffs: tab.pendingDiffs,
+          rangesKey: nextRangesKey,
+          lineRanges: nextLineRanges,
+          diffByChunk: nextDiffByChunk,
+        };
+        rustLayoutRef.current = nextLayout;
+        setRustLayout(nextLayout);
+      }
+
       prevLinesRef.current = { path: tab.path, lines: nextLines };
-      applyText(nextLines.join(eol));
+      applyText(nextText);
     },
-    [applyText, adjustChunk, tab.path, textLines, eol],
+    [applyText, adjustChunk, tab.path, tab.pendingDiffs, normalizedPath, rangesKey, textLines, eol],
   );
 
   // Find overlay support
@@ -706,7 +1032,7 @@ export function ChunkedEditorView({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const total = textLines.length;
+    const total = splitDocumentLines(findTextRef.current).lines.length;
     let restoring = false;
     let touched = false;
     let restoreRaf = 0;
@@ -802,7 +1128,7 @@ export function ChunkedEditorView({
       el.removeEventListener("wheel", onUser);
       el.removeEventListener("pointerdown", onUser);
     };
-  }, [tab.path, textLines.length]);
+  }, [tab.path]);
 
   useEffect(() => {
     const index = findScrollRef.current;
@@ -842,30 +1168,25 @@ export function ChunkedEditorView({
     return total;
   };
 
-  const showBarForChunk = useCallback(
-    (chunkIdx: number | null, hunkIdx?: number) => {
-      if (hideBarTimerRef.current) {
-        clearTimeout(hideBarTimerRef.current);
-        hideBarTimerRef.current = null;
-      }
-      setHoveredChunkIdx(chunkIdx);
-      if (chunkIdx != null && hunkIdx != null && hunkIdx >= 0) {
-        onActiveHunkChange?.(hunkIdx);
-      }
-    },
-    [onActiveHunkChange],
-  );
-
-  const scheduleHideBar = useCallback(() => {
-    if (hideBarTimerRef.current) clearTimeout(hideBarTimerRef.current);
-    hideBarTimerRef.current = setTimeout(() => setHoveredChunkIdx(null), DIFF_BAR_HIDE_MS);
-  }, []);
-
   const navigateHunk = useCallback(
-    (direction: -1 | 1) => {
+    (direction: -1 | 1, fromHunkIndex?: number, currentBlockIds?: string[]) => {
       if (lineRanges.length === 0) return;
-      const cur = activeHunkIndex != null && activeHunkIndex >= 0 ? activeHunkIndex : 0;
-      const nextIdx = Math.max(0, Math.min(cur + direction, lineRanges.length - 1));
+      const cur =
+        fromHunkIndex != null && fromHunkIndex >= 0
+          ? fromHunkIndex
+          : activeHunkIndex != null && activeHunkIndex >= 0
+            ? activeHunkIndex
+            : 0;
+      const skipIds = currentBlockIds ? new Set(currentBlockIds) : null;
+      let nextIdx = cur + direction;
+      while (
+        skipIds &&
+        lineRanges[nextIdx] &&
+        skipIds.has(lineRanges[nextIdx].blockId)
+      ) {
+        nextIdx += direction;
+      }
+      if (nextIdx < 0 || nextIdx >= lineRanges.length) return;
       const next = lineRanges[nextIdx];
       if (!next) return;
       onActiveHunkChange?.(nextIdx);
@@ -953,17 +1274,12 @@ export function ChunkedEditorView({
           </div>
         </div>
       )}
-      <div className="reader-editor-main" onMouseLeave={scheduleHideBar}>
+      <div className="reader-editor-main">
         <div ref={setScrollNode} className="reader-editor-scroll">
           {chunks.map((chunk) => {
             const chunkId = activeRanges[chunk.index]?.id ?? `chunk-${chunk.index}`;
             const find = findForSpan(chunk.startLine, chunk.endLine);
             const diffInfo = diffByChunk.get(chunk.index) ?? null;
-            const showBar =
-              diffInfo != null &&
-              diffInfo.range != null &&
-              diffInfo.hunkIndex >= 0 &&
-              hoveredChunkIdx === chunk.index;
             const rwState = rewriteByChunkId.get(chunkId);
 
             return (
@@ -977,7 +1293,6 @@ export function ChunkedEditorView({
                 findRanges={find.ranges}
                 findActiveIndex={find.activeIndex}
                 diffInfo={diffInfo}
-                showBar={showBar}
                 hunkTotal={lineRanges.length}
                 selected={selectedSet.has(chunkId)}
                 chunkStatus={rwState?.status ?? null}
@@ -988,8 +1303,6 @@ export function ChunkedEditorView({
                 onInspectChunk={onInspectChunk}
                 onChunkChange={onChunkChange}
                 onFocusChange={handleChunkFocusChange}
-                onShowBar={showBarForChunk}
-                onScheduleHideBar={scheduleHideBar}
                 onNavigateHunk={navigateHunk}
                 registerHunkRef={registerHunkRef}
               />

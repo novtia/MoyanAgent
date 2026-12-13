@@ -68,7 +68,7 @@ pub fn restore_timeline_from_blocks(blocks: &[Value]) -> Vec<TimelineSegment> {
 
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
-            Some("goal_iteration") => {
+            Some("goal_iteration") | Some("retry") => {
                 flush_tool_batch(
                     &mut segments,
                     &mut pending_prefix,
@@ -145,6 +145,32 @@ pub fn restore_timeline_from_blocks(blocks: &[Value]) -> Vec<TimelineSegment> {
                 if id.is_empty() {
                     continue;
                 }
+                let thought_signature = block
+                    .get("thoughtSignature")
+                    .or_else(|| block.get("thought_signature"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                // Gemini 3/4 attaches a `thoughtSignature` only to the first
+                // functionCall of each model step; parallel follow-ups in the
+                // same step omit it. Seeing a second tool_use with its own
+                // signature therefore marks a new round even when no thinking
+                // block appeared in between.
+                if thought_signature.is_some()
+                    && !batch_calls.is_empty()
+                    && batch_calls
+                        .first()
+                        .is_some_and(|c| c.thought_signature.is_some())
+                {
+                    flush_tool_batch(
+                        &mut segments,
+                        &mut pending_prefix,
+                        &mut pending_thinking,
+                        &mut batch_calls,
+                        &mut batch_results,
+                    );
+                }
                 batch_calls.push(TimelineToolCall {
                     id: id.clone(),
                     name: block
@@ -153,13 +179,7 @@ pub fn restore_timeline_from_blocks(blocks: &[Value]) -> Vec<TimelineSegment> {
                         .unwrap_or("?")
                         .to_string(),
                     arguments: block.get("input").cloned().unwrap_or_else(|| json!({})),
-                    thought_signature: block
-                        .get("thoughtSignature")
-                        .or_else(|| block.get("thought_signature"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
+                    thought_signature,
                 });
                 // Our schema merges the result back into the tool_use block,
                 // so read `output`/`is_error` directly. A separate

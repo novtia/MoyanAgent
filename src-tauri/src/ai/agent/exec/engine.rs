@@ -224,6 +224,27 @@ impl QueryEngine for ProviderQueryEngine {
                 on_tool_event,
             } = request;
 
+            // Apply per-session sticky Vertex regional endpoint so a session
+            // that previously rotated (global -> us -> eu) on 429 stays on the
+            // warm implicit-cache region across subsequent user turns.
+            // Snapshot the configured endpoint first so a settings change
+            // (e.g. new GCP project ID or region) invalidates any stale pin.
+            let configured_vertex_endpoint = chat.provider.endpoint.clone();
+            if crate::ai::providers::normalize_sdk(&chat.provider.sdk)
+                == crate::ai::providers::VERTEX_SDK
+            {
+                if let Some(sid) = context.session_id.as_deref() {
+                    if let Some(sticky) = crate::ai::providers::sticky_vertex_endpoint(
+                        sid,
+                        &chat.provider.id,
+                        &configured_vertex_endpoint,
+                        &chat.model,
+                    ) {
+                        chat.provider.endpoint = sticky;
+                    }
+                }
+            }
+
             // Push initial attachments (e.g. drained task-notifications)
             // into the chat history as hidden user-meta turns.
             inject_attachments_into_history(&mut chat, &initial_attachments);
@@ -362,6 +383,15 @@ impl QueryEngine for ProviderQueryEngine {
                                             "[agent-loop] turn {turn_count} rotating Vertex endpoint for retry {retry_attempt}/{retry_limit}: {} -> {next}",
                                             chat.provider.endpoint
                                         );
+                                        if let Some(sid) = context.session_id.as_deref() {
+                                            crate::ai::providers::set_sticky_vertex_endpoint(
+                                                sid,
+                                                &chat.provider.id,
+                                                &configured_vertex_endpoint,
+                                                &chat.model,
+                                                &next,
+                                            );
+                                        }
                                         chat.provider.endpoint = next;
                                     }
                                 }
@@ -386,6 +416,17 @@ impl QueryEngine for ProviderQueryEngine {
                                     }
                                 }
                                 continue;
+                            }
+                            if crate::ai::providers::normalize_sdk(&chat.provider.sdk)
+                                == crate::ai::providers::VERTEX_SDK
+                                && chat.provider.endpoint != configured_vertex_endpoint
+                            {
+                                if let Some(sid) = context.session_id.as_deref() {
+                                    crate::ai::providers::clear_sticky_vertex_endpoint(
+                                        sid,
+                                        &chat.provider.id,
+                                    );
+                                }
                             }
                             return Err(e);
                         }

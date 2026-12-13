@@ -177,13 +177,17 @@ pub fn set_session_model(
             .unwrap_or("");
         cw = llm_catalog::lookup_context_window(&conn, &provider_id, sdk, &args.model)?;
     }
-    session::set_provider_model_and_context(
+    let res = session::set_provider_model_and_context(
         &conn,
         &args.id,
         Some(provider_id.as_str()),
         Some(args.model.as_str()),
         cw,
-    )
+    );
+    if res.is_ok() {
+        crate::ai::providers::clear_sticky_vertex_endpoints_for_session(&args.id);
+    }
+    res
 }
 
 #[derive(Debug, Deserialize)]

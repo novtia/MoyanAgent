@@ -12,8 +12,10 @@ interface ReaderDiffActionBarProps {
   hunkIndex: number;
   hunkTotal: number;
   onNavigate: (direction: -1 | 1) => void;
-  onMouseEnter: () => void;
-  onMouseLeave: () => void;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
+  /** Render inline inside a container header (e.g. chunk header) instead of floating. */
+  inline?: boolean;
 }
 
 export function ReaderDiffActionBar({
@@ -25,13 +27,14 @@ export function ReaderDiffActionBar({
   onNavigate,
   onMouseEnter,
   onMouseLeave,
+  inline = false,
 }: ReaderDiffActionBarProps) {
   const { t } = useTranslation();
   const sessionId = useSession((s) => s.activeId);
   const confirmDiffBlock = useReader((s) => s.confirmDiffBlock);
 
   const onConfirm = async (accept: boolean) => {
-    onMouseLeave();
+    onMouseLeave?.();
     if (!sessionId) return;
     try {
       // A merged hunk stands for several Edits; Keep/Undo acts on all of them
@@ -75,7 +78,7 @@ export function ReaderDiffActionBar({
   };
   return (
     <div
-      className="reader-diff-actionbar"
+      className={`reader-diff-actionbar${inline ? " reader-diff-actionbar--inline" : ""}`}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >
