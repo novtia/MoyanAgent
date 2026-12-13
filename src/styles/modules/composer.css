@@ -1793,14 +1793,15 @@
 
 /* ───── slash command popover & /goal control bar ───── */
 .composer-slash-popover {
-  position: fixed;
+  position: absolute;
   z-index: 62;
   width: min(320px, calc(100vw - 32px));
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   box-shadow: var(--shadow-card);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   animation: popover-expand 0.18s var(--ease-pop);
@@ -2024,4 +2025,109 @@
   background: var(--bg);
   border-color: var(--line);
   color: var(--ink);
+}
+
+/* ───── /NSFW file-reading mode strip & chip ───── */
+
+.composer-card.is-nsfw {
+  border-color: var(--rose-500);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--rose-500) 22%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--rose-500) 14%, transparent);
+}
+
+.composer-nsfw-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--rose-500) 10%, var(--bg-soft));
+  border: 1px solid color-mix(in srgb, var(--rose-500) 35%, transparent);
+  color: var(--rose-500);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.composer-nsfw-bar.is-exit {
+  background: var(--bg-soft);
+  border-color: var(--line);
+  color: var(--ink-soft);
+}
+
+.composer-nsfw-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--rose-500);
+  flex: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--rose-500) 25%, transparent);
+}
+
+.composer-nsfw-ico {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.composer-nsfw-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--rose-500);
+  color: #fff;
+  flex: none;
+}
+
+.composer-nsfw-bar.is-exit .composer-nsfw-pill {
+  background: var(--ink-mute);
+}
+
+.composer-nsfw-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-nsfw-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.composer-nsfw-act {
+  border: 1px solid color-mix(in srgb, var(--rose-500) 45%, transparent);
+  background: transparent;
+  color: var(--rose-500);
+  font-family: inherit;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+
+.composer-nsfw-act:hover {
+  background: var(--rose-500);
+  color: #fff;
+}
+
+.composer-pill.composer-nsfw-chip {
+  border-color: color-mix(in srgb, var(--rose-500) 55%, transparent);
+  color: var(--rose-500);
+  background: color-mix(in srgb, var(--rose-500) 10%, transparent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.composer-pill.composer-nsfw-chip:hover {
+  background: color-mix(in srgb, var(--rose-500) 18%, transparent);
+  border-color: var(--rose-500);
 }

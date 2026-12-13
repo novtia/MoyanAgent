@@ -24,6 +24,22 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     descKey: "slash.goalDesc",
     usageKey: "slash.goalUsage",
   },
+  {
+    id: "nsfw",
+    name: "nsfw",
+    insertText: "/nsfw ",
+    labelKey: "slash.nsfwLabel",
+    descKey: "slash.nsfwDesc",
+    usageKey: "slash.nsfwUsage",
+  },
+  {
+    id: "normal",
+    name: "normal",
+    insertText: "/normal",
+    labelKey: "slash.normalLabel",
+    descKey: "slash.normalDesc",
+    usageKey: "slash.normalUsage",
+  },
 ];
 
 export function filterSlashCommands(query: string): SlashCommandDef[] {
@@ -214,4 +230,34 @@ export function stripGoalHeader(prompt: string): string {
   const parsed = parseGoalPrefix(prompt);
   if (!parsed) return prompt;
   return prompt.slice(parsed.headerLength);
+}
+
+export type DraftNsfwCmd =
+  | { kind: "none" }
+  | { kind: "enable" }
+  | { kind: "enable_with_content"; content: string }
+  | { kind: "disable" };
+
+/**
+ * Parse `/nsfw` / `/normal` draft commands, mirroring
+ * `src-tauri/src/app/generation/nsfw.rs`.
+ */
+export function parseDraftNsfwCommand(raw: string): DraftNsfwCmd {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: "none" };
+  const lower = trimmed.toLowerCase();
+  if (lower === "/normal") return { kind: "disable" };
+  if (lower === "/nsfw") return { kind: "enable" };
+  if (lower.startsWith("/nsfw") && /\s/.test(trimmed.charAt(5))) {
+    const arg = trimmed.slice(5).trim();
+    const argLower = arg.toLowerCase();
+    if (!arg || argLower === "on" || arg === "开" || arg === "开启") {
+      return { kind: "enable" };
+    }
+    if (argLower === "off" || arg === "关" || arg === "关闭") {
+      return { kind: "disable" };
+    }
+    return { kind: "enable_with_content", content: arg };
+  }
+  return { kind: "none" };
 }

@@ -97,6 +97,7 @@ pub fn run() {
                     .with_pool(Arc::new(pool.clone())),
             );
             tools.register(crate::ai::agent::tools::fix_tool_call::FixToolCallTool::new());
+            let input_root = paths::agent_inputs_dir(handle)?;
             // Android/iOS has no usable programming shell (and is not PowerShell).
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             tools.register(crate::ai::agent::tools::bash::BashTool::new());
@@ -204,6 +205,7 @@ pub fn run() {
                 prompt_registry,
                 token_stats,
                 session_logger,
+                input_root,
             }));
 
             let state = app.state::<Arc<AppState>>().inner().clone();

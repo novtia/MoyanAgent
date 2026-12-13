@@ -207,6 +207,13 @@ pub fn skills_dir(app: &AppHandle) -> AppResult<PathBuf> {
     Ok(dir)
 }
 
+/// Per-session `/NSFW` input files: `{data_dir}/agent_inputs/<session_id>/input.txt`.
+pub fn agent_inputs_dir(app: &AppHandle) -> AppResult<PathBuf> {
+    let dir = root_dir(app)?.join("agent_inputs");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 pub fn session_dir(app: &AppHandle, session_id: &str) -> AppResult<PathBuf> {
     let dir = sessions_dir(app)?.join(session_id);
     std::fs::create_dir_all(dir.join("in"))?;

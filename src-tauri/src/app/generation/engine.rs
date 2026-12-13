@@ -442,8 +442,11 @@ pub(crate) async fn run_goal_loop(
 
             let (iter_request, iter_prompt) = if iteration == 1 {
                 let mut req = first_request.take().expect("first goal request present");
-                req.prompt = goal.goal_prompt.clone();
-                (req, goal.goal_prompt.clone())
+                if req.prompt != super::nsfw::MODEL_PROMPT_VIA_INPUT_FILE {
+                    req.prompt = goal.goal_prompt.clone();
+                }
+                let p = req.prompt.clone();
+                (req, p)
             } else {
                 let followup = build_goal_followup_prompt(
                     &goal.goal_prompt,
@@ -914,6 +917,16 @@ pub(crate) async fn run_generation_with_options(
         .filter_for_agent(&definition.tools, &definition.disallowed_tools)
     {
         worker.register_arc(tool);
+    }
+    if request
+        .prompt
+        .contains(super::nsfw::MODEL_PROMPT_VIA_INPUT_FILE)
+    {
+        worker.register_arc(Arc::new(
+            crate::ai::agent::tools::read_user_input::ReadUserInputTool::new(
+                state.input_root.clone(),
+            ),
+        ));
     }
     for extra_tool in options.extra_tools {
         worker.register_arc(extra_tool);

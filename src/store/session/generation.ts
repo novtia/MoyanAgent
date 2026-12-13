@@ -139,6 +139,7 @@ export function effectiveSessionForLog(session: SessionWithMessagesAbs["session"
       ...proj.llm_params,
       thinking_enabled: session.llm_params?.thinking_enabled ?? null,
       thinking_effort: session.llm_params?.thinking_effort ?? null,
+      nsfw_input_mode: session.llm_params?.nsfw_input_mode ?? false,
     },
   };
 }

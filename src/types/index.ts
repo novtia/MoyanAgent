@@ -10,6 +10,8 @@ export interface ModelParamSettings {
   thinking_effort: string | null;
   /** Echo only: name of the writer the model imitates (sent as `persona`). */
   persona?: string | null;
+  /** Whether `/NSFW` file-reading input mode is enabled on this session. */
+  nsfw_input_mode?: boolean;
 }
 
 /** Per-1M-token rates for cost estimates (same unit as usage pricing). */

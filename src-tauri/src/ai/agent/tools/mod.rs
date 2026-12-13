@@ -37,6 +37,7 @@ pub mod pe_docs;
 pub mod project_path;
 pub mod prompt_registry;
 pub mod read_receipt;
+pub mod read_user_input;
 pub mod rename;
 pub mod role_state;
 pub mod find_replace;

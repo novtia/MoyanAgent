@@ -45,8 +45,10 @@ import {
 } from "./mention";
 import {
   ComposerGoalBar,
+  ComposerNsfwBar,
   SlashCommandMenu,
   filterSlashCommands,
+  parseDraftNsfwCommand,
   parseGoalPrefix,
   type SlashCommandDef,
 } from "./slash";
@@ -189,6 +191,19 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
   const refreshList = useSession((s) => s.refreshList);
   const reloadActiveSession = useSession((s) => s.reloadActiveSession);
   const setChatMode = useSession((s) => s.setChatMode);
+  const setSessionNsfwMode = useSession((s) => s.setSessionNsfwMode);
+  const sessionNsfwOn = useSession((s) =>
+    Boolean(s.active?.session.llm_params?.nsfw_input_mode),
+  );
+  const effectiveNsfwOn = useSession((s) => {
+    const on = Boolean(s.active?.session.llm_params?.nsfw_input_mode);
+    const cmd = parseDraftNsfwCommand(s.composer.prompt);
+    return (
+      cmd.kind === "enable" ||
+      cmd.kind === "enable_with_content" ||
+      (on && cmd.kind !== "disable")
+    );
+  });
   const settings = useSettings((s) => s.settings);
   const update = useSettings((s) => s.update);
   const projects = useProject((s) => s.projects);
@@ -201,6 +216,7 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
   }, [session?.project_id, projects]);
 
   const editorRef = useRef<ComposerEditorHandle | null>(null);
+  const composerCardRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const paramsRef = useRef<HTMLDivElement | null>(null);
   const thinkingRef = useRef<HTMLDivElement | null>(null);
@@ -217,6 +233,9 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
     CSSProperties | undefined
   >(undefined);
   const [slashAnchor, setSlashAnchor] = useState<SlashTriggerAnchor | null>(null);
+  const [slashCaretStyle, setSlashCaretStyle] = useState<
+    CSSProperties | undefined
+  >(undefined);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [modeOpen, setModeOpen] = useState(false);
@@ -237,6 +256,7 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
 
   const closeSlashMenu = useCallback(() => {
     setSlashAnchor(null);
+    setSlashCaretStyle(undefined);
     setSlashActiveIndex(0);
   }, []);
 
@@ -245,9 +265,28 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
     [slashAnchor],
   );
 
-  const slashCaretStyle = useMemo<CSSProperties | undefined>(() => {
-    if (!slashAnchor) return undefined;
-    return computeCaretMentionStyle(slashAnchor, null);
+  useLayoutEffect(() => {
+    if (!slashAnchor) {
+      setSlashCaretStyle(undefined);
+      return;
+    }
+    const update = () => {
+      setSlashCaretStyle(
+        computeCaretMentionStyle(slashAnchor, composerCardRef.current),
+      );
+    };
+    update();
+    const scrollNodes = scrollableAncestors(composerCardRef.current);
+    for (const n of scrollNodes) {
+      n.addEventListener("scroll", update, { passive: true });
+    }
+    window.addEventListener("resize", update);
+    return () => {
+      for (const n of scrollNodes) {
+        n.removeEventListener("scroll", update);
+      }
+      window.removeEventListener("resize", update);
+    };
   }, [slashAnchor]);
 
   const selectSlashCommand = useCallback(
@@ -985,12 +1024,29 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
     }
   };
 
+  const exitNsfwModeFromChip = useCallback(() => {
+    const state = useSession.getState();
+    const cmd = parseDraftNsfwCommand(state.composer.prompt);
+    if (state.active?.session.llm_params?.nsfw_input_mode) {
+      void setSessionNsfwMode(false);
+    }
+    if (cmd.kind === "enable_with_content") {
+      state.setPrompt(cmd.content);
+    } else if (cmd.kind === "enable") {
+      state.setPrompt("");
+    }
+    editorRef.current?.focus();
+  }, [setSessionNsfwMode]);
+
   return (
     <div className="composer-dock">
       <div className="composer-stack">
         <ComposerErrorBanner />
         <div
-          className={`composer-card ${dragOver ? "drag-over" : ""}`}
+          ref={composerCardRef}
+          className={`composer-card ${dragOver ? "drag-over" : ""} ${
+            !answeringAskUser && !showVideoParams && effectiveNsfwOn ? "is-nsfw" : ""
+          }`}
           data-local-file-dropzone="true"
           data-drop-hint={t("composer.dropHint")}
           onDragEnter={onDragEnter}
@@ -1088,6 +1144,9 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
         )}
 
         <ComposerAskUserBar />
+        {!answeringAskUser && !showVideoParams && (
+          <ComposerNsfwBar onFocusEditor={() => editorRef.current?.focus()} />
+        )}
         {!answeringAskUser && !showVideoParams && <ComposerGoalBar />}
 
         <ComposerEditor
@@ -1095,6 +1154,8 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
           placeholder={
             answeringAskUser
               ? "自定义回答（可选，留空则使用所选选项）"
+              : !showVideoParams && effectiveNsfwOn
+              ? t("composer.placeholderNsfw")
               : hasAttachments
               ? t("composer.placeholderWithAttachments")
               : t("composer.placeholderDefault")
@@ -1332,6 +1393,20 @@ export function Composer({ onEditAttachment, onOpenSettings, needsSetup }: Compo
                 </div>
               )}
             </div>
+            {!answeringAskUser && !showVideoParams && effectiveNsfwOn && (
+              <button
+                type="button"
+                className="composer-pill composer-nsfw-chip"
+                title={
+                  sessionNsfwOn
+                    ? t("slash.nsfwChipExitTitle")
+                    : t("slash.nsfwChipCancelTitle")
+                }
+                onClick={exitNsfwModeFromChip}
+              >
+                /NSFW ×
+              </button>
+            )}
             {showThinking && (
               <div className="composer-thinking" ref={thinkingRef}>
                 <button

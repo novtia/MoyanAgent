@@ -19,6 +19,7 @@ use super::engine::{
     generation_abort_lock, run_agent_chain, run_cancellable_generation, run_goal_loop,
 };
 use super::goal;
+use super::nsfw;
 use super::params::{effective_agent_chain, resolve_session_generation};
 use super::streaming::{
     new_stream_blocks, persist_streamed_assistant_snapshot, snapshot_stream_blocks,
@@ -347,11 +348,83 @@ pub async fn generate_image(
     app: AppHandle,
     req: GenerateReq,
 ) -> Result<GenerateResult, AppError> {
-    let goal_command = goal::parse_goal_command(&req.prompt)?;
+    let nsfw_cmd = nsfw::parse_nsfw_command(&req.prompt);
+    match &nsfw_cmd {
+        nsfw::NsfwCommand::EnableOnly => {
+            let conn = state.conn()?;
+            let session_config = session::get(&conn, &req.session_id)?;
+            if !session_config.llm_params.nsfw_input_mode {
+                let mut next = session_config.llm_params.clone();
+                next.nsfw_input_mode = true;
+                let _ = session::update_config(
+                    &conn,
+                    &req.session_id,
+                    &session_config.system_prompt,
+                    session_config.history_turns,
+                    &next,
+                );
+            }
+            let user_msg =
+                session::insert_message(&conn, &req.session_id, "user", Some(&req.prompt), None)?;
+            let assistant_msg = session::insert_message(
+                &conn,
+                &req.session_id,
+                "assistant",
+                Some(nsfw::REPLY_ENABLED),
+                None,
+            )?;
+            let user_full = reload_message(&conn, &user_msg.id)?;
+            let assistant_full = reload_message(&conn, &assistant_msg.id)?;
+            return Ok(GenerateResult {
+                user_message: decorate_message(&app, user_full),
+                assistant_message: decorate_message(&app, assistant_full),
+            });
+        }
+        nsfw::NsfwCommand::DisableOnly => {
+            let conn = state.conn()?;
+            let session_config = session::get(&conn, &req.session_id)?;
+            if session_config.llm_params.nsfw_input_mode {
+                let mut next = session_config.llm_params.clone();
+                next.nsfw_input_mode = false;
+                let _ = session::update_config(
+                    &conn,
+                    &req.session_id,
+                    &session_config.system_prompt,
+                    session_config.history_turns,
+                    &next,
+                );
+            }
+            let user_msg =
+                session::insert_message(&conn, &req.session_id, "user", Some(&req.prompt), None)?;
+            let assistant_msg = session::insert_message(
+                &conn,
+                &req.session_id,
+                "assistant",
+                Some(nsfw::REPLY_DISABLED),
+                None,
+            )?;
+            let user_full = reload_message(&conn, &user_msg.id)?;
+            let assistant_full = reload_message(&conn, &assistant_msg.id)?;
+            return Ok(GenerateResult {
+                user_message: decorate_message(&app, user_full),
+                assistant_message: decorate_message(&app, assistant_full),
+            });
+        }
+        nsfw::NsfwCommand::EnableWithContent(_) | nsfw::NsfwCommand::None => {}
+    }
+
+    let nsfw_inline_content: Option<String> = match nsfw_cmd {
+        nsfw::NsfwCommand::EnableWithContent(content) => Some(content),
+        _ => None,
+    };
+    let raw_content_for_parsing = nsfw_inline_content
+        .as_deref()
+        .unwrap_or(req.prompt.as_str());
+    let goal_command = goal::parse_goal_command(raw_content_for_parsing)?;
     let effective_prompt = goal_command
         .as_ref()
         .map(|g| g.goal_prompt.as_str())
-        .unwrap_or(req.prompt.as_str());
+        .unwrap_or(raw_content_for_parsing);
 
     // 1) gather settings + attachment bytes + history synchronously
     let (
@@ -365,10 +438,27 @@ pub async fn generate_image(
         session_prompt,
         resolved_provider,
         resolved_model,
+        via_input_file,
+        prompt_for_model,
     ) = {
         let conn = state.conn()?;
         let s = settings::read(&conn)?;
-        let session_config = session::get(&conn, &req.session_id)?;
+        let mut session_config = session::get(&conn, &req.session_id)?;
+        if nsfw_inline_content.is_some() && !session_config.llm_params.nsfw_input_mode {
+            let mut next = session_config.llm_params.clone();
+            next.nsfw_input_mode = true;
+            if session::update_config(
+                &conn,
+                &req.session_id,
+                &session_config.system_prompt,
+                session_config.history_turns,
+                &next,
+            )
+            .is_ok()
+            {
+                session_config.llm_params.nsfw_input_mode = true;
+            }
+        }
         let generation_agent = session::session_generation_agent(&session_config);
         let agent_chain = effective_agent_chain(&conn, &session_config);
         let project_cwd = session_project_cwd(&conn, &req.session_id);
@@ -427,10 +517,24 @@ pub async fn generate_image(
             None,
             history_turns.max(0) as usize,
         )?;
+        let via_input_file =
+            (nsfw_inline_content.is_some() || session_config.llm_params.nsfw_input_mode)
+                && !effective_prompt.trim().is_empty();
+        let prompt_for_model = if via_input_file {
+            crate::ai::agent::tools::read_user_input::write_user_input_for_session(
+                project_cwd.as_deref(),
+                &state.input_root,
+                &req.session_id,
+                effective_prompt,
+            )?;
+            nsfw::MODEL_PROMPT_VIA_INPUT_FILE.to_string()
+        } else {
+            effective_prompt.to_string()
+        };
         let mut chat_request = router::build_chat_request(
             &resolved.provider,
             &resolved.model,
-            effective_prompt.to_string(),
+            prompt_for_model.clone(),
             atts,
             session_prompt.clone(),
             hist,
@@ -460,9 +564,23 @@ pub async fn generate_image(
             session_prompt,
             resolved.provider,
             resolved.model,
+            via_input_file,
+            prompt_for_model,
         )
     };
-    let params_json = params.to_message_params_json().to_string();
+    let mut params_val = params.to_message_params_json();
+    if via_input_file {
+        if let Some(obj) = params_val.as_object_mut() {
+            obj.insert("viaInputFile".into(), serde_json::Value::Bool(true));
+            if let Some(ref inline) = nsfw_inline_content {
+                obj.insert(
+                    "inputFileContent".into(),
+                    serde_json::Value::String(inline.clone()),
+                );
+            }
+        }
+    }
+    let params_json = params_val.to_string();
     let is_video_generation = chat_request.provider.sdk == crate::ai::providers::ARK_VIDEO_SDK;
     let chat_request_cache_enabled = chat_request.context_cache_enabled;
 
@@ -509,7 +627,7 @@ pub async fn generate_image(
             .collect();
         state
             .session_logger
-            .log_user_message(&log_ctx, &req.prompt, attachments);
+            .log_user_message(&log_ctx, &prompt_for_model, attachments);
     }
 
     // ensure session title reflects first prompt
@@ -519,7 +637,7 @@ pub async fn generate_image(
             // Never feed the raw message to the title model or the fallback:
             // it may open with a serialized `@"C:\\…\\大纲.md"` file mention,
             // and that path is what ended up as the session title.
-            let title_source = title::title_source_text(&req.prompt);
+            let title_source = title::title_source_text(raw_content_for_parsing);
             match settings::quick_model_target(&settings_snapshot) {
                 Some((provider, model_id)) => {
                     // Generate a concise title with the configured quick model
@@ -636,7 +754,7 @@ pub async fn generate_image(
                         &user_msg.id,
                         chain,
                         generation_agent,
-                        &req.prompt,
+                        &prompt_for_model,
                         chat_request,
                         &resolved_provider,
                         &resolved_model,
@@ -654,7 +772,7 @@ pub async fn generate_image(
                         &state,
                         &req.session_id,
                         generation_agent,
-                        req.prompt.clone(),
+                        prompt_for_model,
                         chat_request,
                         Some(on_text_delta),
                         Some(on_tool_event),
@@ -1013,11 +1131,22 @@ pub async fn regenerate_image(
     if prompt.trim().is_empty() && user_msg_existing.images.is_empty() {
         return Err(AppError::Invalid("用户消息没有提示词或媒体附件".into()));
     }
-    let goal_command = goal::parse_goal_command(prompt)?;
+    let stored_inline_content: Option<String> = user_msg_existing
+        .params
+        .as_ref()
+        .and_then(|p| p.get("inputFileContent"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| match nsfw::parse_nsfw_command(prompt) {
+            nsfw::NsfwCommand::EnableWithContent(c) => Some(c),
+            _ => None,
+        });
+    let raw_content_for_parsing = stored_inline_content.as_deref().unwrap_or(prompt);
+    let goal_command = goal::parse_goal_command(raw_content_for_parsing)?;
     let effective_prompt = goal_command
         .as_ref()
         .map(|g| g.goal_prompt.as_str())
-        .unwrap_or(prompt);
+        .unwrap_or(raw_content_for_parsing);
 
     // Reclaim writes and trace entries from any previous attempt at this same
     // turn (including cancelled / errored runs or resends where no assistant
@@ -1046,6 +1175,8 @@ pub async fn regenerate_image(
         session_prompt,
         resolved_provider,
         resolved_model,
+        params_json,
+        prompt_for_model,
     ) = {
         let conn = state.conn()?;
         let s = settings::read(&conn)?;
@@ -1104,7 +1235,26 @@ pub async fn regenerate_image(
                 req.seed,
             );
         }
-        let params_json = params.to_message_params_json().to_string();
+        let via_input_file = user_msg_existing
+            .params
+            .as_ref()
+            .and_then(|p| p.get("viaInputFile"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(session_config.llm_params.nsfw_input_mode)
+            && !effective_prompt.trim().is_empty();
+        let mut params_val = params.to_message_params_json();
+        if via_input_file {
+            if let Some(obj) = params_val.as_object_mut() {
+                obj.insert("viaInputFile".into(), serde_json::Value::Bool(true));
+                if let Some(ref inline) = stored_inline_content {
+                    obj.insert(
+                        "inputFileContent".into(),
+                        serde_json::Value::String(inline.clone()),
+                    );
+                }
+            }
+        }
+        let params_json = params_val.to_string();
         session::update_message_params(&conn, &req.user_message_id, &params_json)?;
         session::touch(&conn, &req.session_id)?;
         let hist = build_history(
@@ -1114,10 +1264,21 @@ pub async fn regenerate_image(
             Some(user_msg_existing.created_at),
             history_turns.max(0) as usize,
         )?;
+        let prompt_for_model = if via_input_file {
+            crate::ai::agent::tools::read_user_input::write_user_input_for_session(
+                project_cwd.as_deref(),
+                &state.input_root,
+                &req.session_id,
+                effective_prompt,
+            )?;
+            nsfw::MODEL_PROMPT_VIA_INPUT_FILE.to_string()
+        } else {
+            effective_prompt.to_string()
+        };
         let mut chat_request = router::build_chat_request(
             &resolved.provider,
             &resolved.model,
-            effective_prompt.to_string(),
+            prompt_for_model.clone(),
             atts,
             session_prompt.clone(),
             hist,
@@ -1142,9 +1303,10 @@ pub async fn regenerate_image(
             session_prompt,
             resolved.provider,
             resolved.model,
+            params_json,
+            prompt_for_model,
         )
     };
-    let params_json = params.to_message_params_json().to_string();
     let is_video_generation = chat_request.provider.sdk == crate::ai::providers::ARK_VIDEO_SDK;
     let chat_request_cache_enabled = chat_request.context_cache_enabled;
 
@@ -1180,7 +1342,7 @@ pub async fn regenerate_image(
             .collect();
         state
             .session_logger
-            .log_user_message(&log_ctx, prompt, attachments);
+            .log_user_message(&log_ctx, &prompt_for_model, attachments);
     }
 
     let _ = app.emit(
@@ -1265,7 +1427,7 @@ pub async fn regenerate_image(
                         &req.user_message_id,
                         chain,
                         generation_agent,
-                        prompt,
+                        &prompt_for_model,
                         chat_request,
                         &resolved_provider,
                         &resolved_model,
@@ -1283,7 +1445,7 @@ pub async fn regenerate_image(
                         &state,
                         &req.session_id,
                         generation_agent,
-                        prompt.to_string(),
+                        prompt_for_model,
                         chat_request,
                         Some(on_text_delta),
                         Some(on_tool_event),

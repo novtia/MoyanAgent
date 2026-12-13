@@ -44,6 +44,8 @@ pub struct AppState {
     pub token_stats: Arc<token_log::TokenStatsRecorder>,
     /// Session content logger (per-session JSON files, for debugging).
     pub session_logger: Arc<session_log::SessionLogger>,
+    /// Root directory for `/NSFW` file-reading mode (`<root>/<session_id>/input.txt`).
+    pub input_root: std::path::PathBuf,
 }
 
 impl AppState {

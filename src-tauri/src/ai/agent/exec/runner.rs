@@ -240,6 +240,18 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
 
     task_store.set_state(&task_id, crate::ai::agent::core::task::TaskState::Running);
 
+    let mut tool_anchor = definition.anchor_tools.clone();
+    if !tool_anchor.is_empty()
+        && tools
+            .get(crate::ai::agent::tools::read_user_input::TOOL_NAME)
+            .is_some()
+        && !tool_anchor
+            .iter()
+            .any(|t| t == crate::ai::agent::tools::read_user_input::TOOL_NAME)
+    {
+        tool_anchor.push(crate::ai::agent::tools::read_user_input::TOOL_NAME.to_string());
+    }
+
     let result = drive(
         engine,
         chat_request,
@@ -248,7 +260,7 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
         initial_attachments,
         definition.max_turns,
         unlimited_turns,
-        definition.anchor_tools.clone(),
+        tool_anchor,
         on_text_delta,
         on_tool_event,
     )

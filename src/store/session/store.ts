@@ -622,6 +622,34 @@ export const useSession = create<SessionStore>((set, get) => {
     }
   },
 
+  setSessionNsfwMode: async (enabled) => {
+    const a = get().active;
+    if (!a) return;
+    const sessionId = a.session.id;
+    const cur = a.session.llm_params;
+    if (Boolean(cur.nsfw_input_mode) === enabled) {
+      return;
+    }
+    const llm: ModelParamSettings = {
+      ...cur,
+      nsfw_input_mode: enabled,
+    };
+    try {
+      await api.updateSessionConfig(
+        sessionId,
+        a.session.system_prompt,
+        a.session.history_turns,
+        llm,
+      );
+      const now = get().active;
+      if (now && now.session.id === sessionId) {
+        set({ active: { ...now, session: { ...now.session, llm_params: llm } } });
+      }
+    } catch (e) {
+      console.warn(e);
+    }
+  },
+
   setChatMode: async (mode) => {
     const id = get().activeId;
     const active = get().active;

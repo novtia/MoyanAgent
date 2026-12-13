@@ -103,6 +103,10 @@ pub struct ModelParamSettings {
     /// (`echo.fulcrum.inc`), which rejects requests without it.
     #[serde(default)]
     pub persona: Option<String>,
+    /// Whether `/NSFW` file-reading input mode is enabled on this session
+    /// (user input is written to `input.txt` and read by the model via `ReadUserInput`).
+    #[serde(default, alias = "nsfwInputMode")]
+    pub nsfw_input_mode: bool,
 }
 
 impl ModelParamSettings {
@@ -140,6 +144,7 @@ impl Default for ModelParamSettings {
             thinking_enabled: None,
             thinking_effort: None,
             persona: None,
+            nsfw_input_mode: false,
         }
     }
 }

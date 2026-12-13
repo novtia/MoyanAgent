@@ -26,11 +26,13 @@ pub(crate) fn effective_session_params(
     if let Some(ref pid) = sess.project_id {
         if let Ok(proj) = project::get(conn, pid) {
             // Projects share sampling params across their sessions, but the
-            // thinking toggle is a per-session composer control (not part of the
-            // project config UI), so it must stay session-owned even here.
+            // thinking toggle and `/NSFW` input mode are per-session composer
+            // controls (not part of the project config UI), so they must stay
+            // session-owned even here.
             let mut llm = proj.llm_params;
             llm.thinking_enabled = sess.llm_params.thinking_enabled;
             llm.thinking_effort = sess.llm_params.thinking_effort.clone();
+            llm.nsfw_input_mode = sess.llm_params.nsfw_input_mode;
             return EffectiveSessionParams {
                 system_prompt: proj.system_prompt,
                 history_turns: proj.history_turns,

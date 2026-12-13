@@ -188,6 +188,8 @@ export interface SessionStore {
    * session is not the active one or the value is unchanged.
    */
   persistComposerThinking: (sessionId: string) => Promise<void>;
+  /** Toggle and persist `/NSFW` file-reading input mode on the active session. */
+  setSessionNsfwMode: (enabled: boolean) => Promise<void>;
   setChatMode: (mode: ComposerChatMode) => Promise<void>;
   setAgentChain: (chain: ChainEntry[]) => Promise<void>;
   setWorkflowPhase: (phase: WorkflowPhase | null) => Promise<void>;

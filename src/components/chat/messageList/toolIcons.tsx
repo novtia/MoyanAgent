@@ -19,6 +19,7 @@ function Icon({ children }: { children: ReactNode }) {
 export function ToolGlyph({ tool }: { tool: string }) {
   switch (tool) {
     case "Read":
+    case "ReadUserInput":
       return (
         <Icon>
           <path d="M12 6.4c-1.7-1.1-3.8-1.5-6.4-.6v12c2.6-.9 4.7-.5 6.4.6" />

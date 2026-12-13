@@ -302,6 +302,21 @@ pub(crate) fn message_timeline_for_history(m: &session::Message) -> Vec<chat::Ti
 pub(crate) fn history_text_for_message(m: &session::Message) -> Option<String> {
     use crate::ai::stream_split::strip_leaked_host_tool_log;
 
+    if m.role == "user" {
+        let is_via_input_file = m
+            .params
+            .as_ref()
+            .and_then(|p| p.get("viaInputFile"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_via_input_file
+            && (m.text.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || !m.images.is_empty())
+        {
+            return Some(crate::app::generation::nsfw::HISTORY_PLACEHOLDER_VIA_INPUT_FILE.to_string());
+        }
+    }
+
     if m.role == "assistant" {
         let timeline = message_timeline_for_history(m);
         let summary = crate::ai::block_timeline::timeline_summary_text(&timeline);

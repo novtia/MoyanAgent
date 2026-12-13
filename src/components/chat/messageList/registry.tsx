@@ -12,6 +12,7 @@ import { GrepToolCard } from "./GrepToolCard";
 import { ListFilesCard } from "./ListFilesCard";
 import { NovelAIToolCard } from "./NovelAIToolCard";
 import { ReadToolCard } from "./ReadToolCard";
+import { ReadUserInputCard } from "./ReadUserInputCard";
 import { RenameDocCard } from "./RenameDocCard";
 import { SplitDocCard } from "./SplitDocCard";
 import { RoleStateChip } from "./RoleStateChip";
@@ -31,6 +32,7 @@ const TOOL_REGISTRY: Record<string, ComponentType<ToolCardProps>> = {
   FindReplace: FindReplaceCard,
   Write: StreamingDocCard,
   Read: ReadToolCard,
+  ReadUserInput: ReadUserInputCard,
   Delete: DeleteDocCard,
   Rename: RenameDocCard,
   SplitDoc: SplitDocCard,
