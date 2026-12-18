@@ -6,6 +6,7 @@ import {
   type ReaderFileTab,
 } from "../../../../store/reader";
 import { api } from "../../../../api/tauri";
+import { rejectAllLocalRewriteDiffs } from "./utils/localRewriteDiff";
 
 interface ReaderDiffHeaderBarProps {
   tab: ReaderFileTab;
@@ -65,7 +66,7 @@ export function ReaderDiffHeaderBar({
 
   const handleRejectAll = async () => {
     if (hasLocalOnly) {
-      const result = rejectAllDiffs(tab.path);
+      const result = rejectAllLocalRewriteDiffs(tab.path);
       if (result && sessionId) {
         try {
           await api.writeProjectFile(

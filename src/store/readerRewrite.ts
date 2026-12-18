@@ -146,6 +146,8 @@ interface ReaderRewriteState {
   updateItemText: (path: string, itemId: string, text: string) => void;
   /** Mark one or more items as applied to original. */
   markApplied: (path: string, itemIds: string[]) => void;
+  /** Unmark applied state when local rewrite diffs are rejected/undone. */
+  unmarkApplied: (path: string, itemIds?: string[], chunkIds?: string[]) => void;
   /** Pump queued items up to configured concurrency. */
   pump: (path: string) => void;
   /** Handle backend `rewrite://progress` events. */
@@ -415,6 +417,36 @@ export const useReaderRewrite = create<ReaderRewriteState>((set, get) => ({
           items: session.items.map((it) =>
             idSet.has(it.id) ? { ...it, applied: true } : it,
           ),
+        },
+      },
+    });
+  },
+
+  unmarkApplied: (path, itemIds, chunkIds) => {
+    const key = normalizeReaderPath(path);
+    const session = get().byPath[key];
+    if (!session) return;
+    const idSet = itemIds && itemIds.length > 0 ? new Set(itemIds) : null;
+    const chunkSet = chunkIds && chunkIds.length > 0 ? new Set(chunkIds) : null;
+    if (!idSet && !chunkSet) return;
+    let changed = false;
+    const nextItems = session.items.map((it) => {
+      const matched =
+        (idSet != null && idSet.has(it.id)) ||
+        (chunkSet != null && it.chunkId != null && chunkSet.has(it.chunkId));
+      if (matched && it.applied) {
+        changed = true;
+        return { ...it, applied: false };
+      }
+      return it;
+    });
+    if (!changed) return;
+    set({
+      byPath: {
+        ...get().byPath,
+        [key]: {
+          ...session,
+          items: nextItems,
         },
       },
     });

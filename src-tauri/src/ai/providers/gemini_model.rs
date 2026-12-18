@@ -41,9 +41,29 @@ pub(crate) fn is_media_model(model: &str) -> bool {
     m.contains("image") || m.contains("imagen") || m.contains("veo")
 }
 
-/// The model reasons by version alone (2.5 and every later release).
+fn is_non_reasoning_unversioned(id: &str) -> bool {
+    if id.contains("embedding") || id.contains("aqa") || id.contains("tts") {
+        return true;
+    }
+    let stem = id.rsplit('/').next().unwrap_or(id);
+    matches!(stem, "gemini-pro" | "gemini-pro-vision" | "gemini-ultra")
+}
+
+/// The model reasons by version alone (2.5 and every later release), or as an
+/// unversioned modern Gemini codename / alias (e.g. `gemini-helium`,
+/// `gemini-flash-latest`).
 pub(crate) fn implies_reasoning(model: &str) -> bool {
-    !is_media_model(model) && gemini_version(model).is_some_and(|v| v >= THINKING_MIN)
+    if is_media_model(model) {
+        return false;
+    }
+    let id = model.to_ascii_lowercase();
+    if !id.contains("gemini-") {
+        return false;
+    }
+    match gemini_version(&id) {
+        Some(v) => v >= THINKING_MIN,
+        None => !is_non_reasoning_unversioned(&id),
+    }
 }
 
 /// Whether to ask for thought summaries (`includeThoughts`) even when the user
@@ -55,10 +75,11 @@ pub(crate) fn supports_thought_summaries(model: &str) -> bool {
     implies_reasoning(model) || model.to_ascii_lowercase().contains("thinking")
 }
 
-/// `thinkingLevel` (Gemini 3+) vs. `thinkingBudget` (2.5 and unversioned
-/// thinking models).
+/// `thinkingLevel` (Gemini 3+ and unversioned modern models such as
+/// `gemini-helium` / `gemini-flash-latest`) vs. `thinkingBudget` (explicitly
+/// versioned < 3.0 models such as Gemini 2.5 and 2.0-thinking).
 pub(crate) fn uses_thinking_level(model: &str) -> bool {
-    gemini_version(model).is_some_and(|v| v >= THINKING_LEVEL_MIN)
+    gemini_version(model).map_or(true, |v| v >= THINKING_LEVEL_MIN)
 }
 
 #[cfg(test)]
@@ -88,6 +109,9 @@ mod tests {
             "gemini-3.8-flash",
             "gemini-4-argon",
             "gemini-10-x",
+            "gemini-helium",
+            "publishers/google/models/gemini-helium",
+            "gemini-flash-latest",
         ] {
             assert!(uses_thinking_level(id), "{id}");
             assert!(implies_reasoning(id), "{id}");
@@ -96,6 +120,9 @@ mod tests {
         assert!(implies_reasoning("gemini-2.5-pro"));
         assert!(!implies_reasoning("gemini-2.0-flash"));
         assert!(!implies_reasoning("gemini-1.5-pro"));
+        assert!(!implies_reasoning("gemini-pro"));
+        assert!(!implies_reasoning("gemini-embedding-001"));
+        assert!(!implies_reasoning("gpt-5"));
     }
 
     #[test]

@@ -19,11 +19,27 @@ function isMediaModel(id: string): boolean {
   return id.includes("image") || id.includes("imagen") || id.includes("veo");
 }
 
-/** The model reasons by version alone (2.5 and every later release). */
+function isNonReasoningUnversioned(id: string): boolean {
+  if (id.includes("embedding") || id.includes("aqa") || id.includes("tts")) {
+    return true;
+  }
+  const stem = id.slice(id.lastIndexOf("/") + 1);
+  return (
+    stem === "gemini-pro" ||
+    stem === "gemini-pro-vision" ||
+    stem === "gemini-ultra"
+  );
+}
+
+/**
+ * The model reasons by version alone (2.5 and every later release), or as an
+ * unversioned modern Gemini codename / alias (e.g. `gemini-helium`,
+ * `gemini-flash-latest`).
+ */
 export function geminiImpliesReasoning(modelId: string): boolean {
   const id = modelId.toLowerCase();
-  if (isMediaModel(id)) return false;
+  if (isMediaModel(id) || !id.includes("gemini-")) return false;
   const v = geminiVersion(id);
-  if (!v) return false;
+  if (!v) return !isNonReasoningUnversioned(id);
   return v[0] > THINKING_MIN[0] || (v[0] === THINKING_MIN[0] && v[1] >= THINKING_MIN[1]);
 }

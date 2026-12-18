@@ -279,26 +279,31 @@ export const useReaderChunks = create<ReaderChunksState>((set, get) => ({
     const key = normalizeReaderPath(path);
     const cur = get().byPath[key];
     if (!cur || deltas.length === 0) return;
-    // Apply from highest chunkIndex to lowest so earlier indices stay valid.
-    const sorted = deltas.slice().sort((a, b) => b.chunkIndex - a.chunkIndex);
-    let ranges = cur.ranges;
-    let runningLineCount = cur.lineCount;
-    for (const item of sorted) {
-      runningLineCount += item.delta;
+    const deltaByIndex = new Map<number, number>();
+    for (const item of deltas) {
       if (item.delta !== 0) {
-        ranges = shiftRangesAt(ranges, item.chunkIndex, item.delta, Math.max(1, runningLineCount));
+        deltaByIndex.set(
+          item.chunkIndex,
+          (deltaByIndex.get(item.chunkIndex) ?? 0) + item.delta,
+        );
       }
     }
     const finalLast = Math.max(0, newLineCount - 1);
-    const clamped = ranges.map((r) => {
-      const s = Math.min(r.startLine, finalLast);
-      const e = Math.min(Math.max(s, r.endLine), finalLast);
+    let cumulativeShift = 0;
+    const nextRanges = cur.ranges.map((r, idx) => {
+      const ownDelta = deltaByIndex.get(idx) ?? 0;
+      const s = Math.min(Math.max(0, r.startLine + cumulativeShift), finalLast);
+      const e = Math.min(
+        Math.max(s, r.endLine + cumulativeShift + ownDelta),
+        finalLast,
+      );
+      cumulativeShift += ownDelta;
       return { ...r, startLine: s, endLine: e };
     });
     set((s) => ({
       byPath: {
         ...s.byPath,
-        [key]: { ...cur, lineCount: newLineCount, ranges: clamped },
+        [key]: { ...cur, lineCount: newLineCount, ranges: nextRanges },
       },
     }));
   },

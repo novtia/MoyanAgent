@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  isEpubFileType,
   isMediaFileType,
+  isNonTextFileType,
   type ReaderFileTab,
 } from "../../../../../store/reader";
 import type { RewriteMode } from "../../../../../store/readerRewrite";
@@ -8,6 +10,7 @@ import { ReaderDiffHeaderBar } from "../ReaderDiffHeaderBar";
 import { ReaderEditor } from "../ReaderEditor";
 import { ReaderMarkdownPreview } from "../ReaderMarkdownPreview";
 import type { ChunkRewriteTarget } from "./ChunkedEditorView";
+import { EpubReader } from "./EpubReader";
 import { MediaReader } from "./MediaReader";
 
 /** Editor pane body: media viewer, markdown preview, or the source/diff editor. */
@@ -28,8 +31,8 @@ export function ReaderFilePane({
   const [activeHunkIndex, setActiveHunkIndex] = useState(() =>
     tab.pendingDiffs.length > 1 ? 0 : -1,
   );
-  const media = isMediaFileType(tab.fileType);
-  const hasPendingDiff = !media && tab.pendingDiffs.length > 0;
+  const nonText = isNonTextFileType(tab.fileType);
+  const hasPendingDiff = !nonText && tab.pendingDiffs.length > 0;
   // Keep preview + source mounted together so toggling does not reset scroll.
   // Pending diffs must not kick the user out of preview — they are reading.
   const canPreview = tab.fileType === "markdown";
@@ -74,6 +77,16 @@ export function ReaderFilePane({
       <div className="document-reader reader-file-pane reader-file-pane--media">
         <div className="document-reader-body reader-file-body">
           <MediaReader path={tab.path} fileType={tab.fileType} />
+        </div>
+      </div>
+    );
+  }
+
+  if (isEpubFileType(tab.fileType)) {
+    return (
+      <div className="document-reader reader-file-pane reader-file-pane--epub">
+        <div className="document-reader-body reader-file-body">
+          <EpubReader path={tab.path} />
         </div>
       </div>
     );

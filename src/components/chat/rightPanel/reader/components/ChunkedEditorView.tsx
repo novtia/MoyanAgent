@@ -684,12 +684,15 @@ export function ChunkedEditorView({
     const reqId = ++layoutReqIdRef.current;
     const tLayoutStart = performance.now();
 
+    const rangeByChunkId = new Map(activeRanges.map((r) => [r.id, r]));
+
     void api
       .computeReaderChunkLayout({
         text: tab.text,
         chunkChars,
         blocks: tab.pendingDiffs.map((d) => {
-          const pin = pinnedBlockRangesRef.current.get(d.id);
+          const boundRange = d.chunkId ? rangeByChunkId.get(d.chunkId) : undefined;
+          const pin = boundRange ?? pinnedBlockRangesRef.current.get(d.id);
           return {
             id: d.id,
             before: d.before,

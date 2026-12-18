@@ -609,17 +609,18 @@ pub async fn generate_image(
         };
         state.session_logger.log_settings(
             &log_ctx,
-            serde_json::json!({
-                "system_prompt": session_prompt,
-                "model": chat_request.model,
-                "provider": chat_request.provider.id,
-                "agent_type": generation_agent,
-                "agent_chain": serde_json::to_value(&agent_chain).unwrap_or(serde_json::Value::Null),
-                "generation_params": serde_json::from_str::<serde_json::Value>(&params_json)
+            session_log::SessionSettingsSnapshot {
+                system_prompt: session_prompt.clone(),
+                model: chat_request.model.clone(),
+                provider: chat_request.provider.id.clone(),
+                agent_type: generation_agent.to_string(),
+                agent_chain: serde_json::to_value(&agent_chain).unwrap_or(serde_json::Value::Null),
+                generation_params: serde_json::from_str::<serde_json::Value>(&params_json)
                     .unwrap_or(serde_json::Value::Null),
-                "thinking_enabled": params.model.thinking_enabled,
-                "thinking_effort": params.model.resolved_thinking_effort(),
-            }),
+                thinking_enabled: params.model.thinking_enabled,
+                thinking_effort: params.model.resolved_thinking_effort(),
+                regenerate: false,
+            },
         );
         let attachments = attachment_image_ids
             .iter()
@@ -1321,18 +1322,18 @@ pub async fn regenerate_image(
         };
         state.session_logger.log_settings(
             &log_ctx,
-            serde_json::json!({
-                "system_prompt": session_prompt,
-                "model": chat_request.model,
-                "provider": chat_request.provider.id,
-                "agent_type": generation_agent,
-                "agent_chain": serde_json::to_value(&agent_chain).unwrap_or(serde_json::Value::Null),
-                "generation_params": serde_json::from_str::<serde_json::Value>(&params_json)
+            session_log::SessionSettingsSnapshot {
+                system_prompt: session_prompt.clone(),
+                model: chat_request.model.clone(),
+                provider: chat_request.provider.id.clone(),
+                agent_type: generation_agent.to_string(),
+                agent_chain: serde_json::to_value(&agent_chain).unwrap_or(serde_json::Value::Null),
+                generation_params: serde_json::from_str::<serde_json::Value>(&params_json)
                     .unwrap_or(serde_json::Value::Null),
-                "thinking_enabled": params.model.thinking_enabled,
-                "thinking_effort": params.model.resolved_thinking_effort(),
-                "regenerate": true,
-            }),
+                thinking_enabled: params.model.thinking_enabled,
+                thinking_effort: params.model.resolved_thinking_effort(),
+                regenerate: true,
+            },
         );
         let attachments = user_msg_existing
             .images

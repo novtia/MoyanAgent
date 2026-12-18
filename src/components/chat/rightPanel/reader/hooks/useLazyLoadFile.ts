@@ -3,7 +3,7 @@ import { api } from "../../../../../api/tauri";
 import {
   countWords,
   inferFileType,
-  isMediaFileType,
+  isNonTextFileType,
   syncPendingDiffsForPath,
   useReader,
   type ReaderFileTab,
@@ -30,8 +30,8 @@ export function useLazyLoadFile(
     if (!path || !activeId) return;
 
     const fileType = inferFileType(path);
-    // Upgrade a stale text tab that was incorrectly opened for a media file.
-    if (tab && isMediaFileType(fileType) && !isMediaFileType(tab.fileType)) {
+    // Upgrade a stale text tab that was incorrectly opened for a media/EPUB file.
+    if (tab && isNonTextFileType(fileType) && !isNonTextFileType(tab.fileType)) {
       openDoc({ path, text: "", fileType, chars: 0, lines: 0 });
       return;
     }
@@ -43,8 +43,8 @@ export function useLazyLoadFile(
     let cancelled = false;
     setLoadError(null);
 
-    if (isMediaFileType(fileType)) {
-      // Media tabs do not decode bytes — the viewer loads via asset protocol.
+    if (isNonTextFileType(fileType)) {
+      // Media and EPUB tabs do not decode text via backend — viewers load via asset protocol.
       openDoc({ path, text: "", fileType, chars: 0, lines: 0 });
       return;
     }

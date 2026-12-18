@@ -8,7 +8,7 @@ import { openContextMenu } from "../../../context-menu";
 import { dialog } from "../../../ui/Dialog";
 import { toast } from "../../../ui/Toast";
 import {
-  isMediaFileType,
+  isNonTextFileType,
   normalizeReaderPath,
   readerFileName,
   syncPendingDiffsForPath,
@@ -86,7 +86,7 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
   }, [path, tabs]);
 
   const isMarkdown = tab?.fileType === "markdown";
-  const isMedia = isMediaFileType(tab?.fileType);
+  const isMedia = isNonTextFileType(tab?.fileType);
   const hasPendingDiff = !isMedia && (tab?.pendingDiffs.length ?? 0) > 0;
 
   // Find belongs to the visible tab: bind it here, and only listen for the
@@ -283,6 +283,7 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
     path ? s.byPath[normalizeReaderPath(path)] : undefined,
   );
   const ensureChunkSnapshot = useReaderChunks((s) => s.ensureSnapshot);
+  const resliceChunkSnapshot = useReaderChunks((s) => s.resliceSnapshot);
   const clearChunkSnapshot = useReaderChunks((s) => s.clearSnapshot);
   const adjustChunkRange = useReaderChunks((s) => s.adjustChunk);
   const adjustChunksBatch = useReaderChunks((s) => s.adjustChunksBatch);
@@ -496,11 +497,13 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
 
   const applyRewriteItem = useCallback(
     async (item: RewriteItem) => {
-      if (!tab || !path || item.status === "running" || item.status === "queued") return;
+      if (!path || item.status === "running" || item.status === "queued") return;
+      const liveTab = useReader.getState().getTabByPath(path) ?? tab;
+      if (!liveTab) return;
       const rewritten = item.text.trim();
       if (!rewritten) return;
 
-      const { lines, eol } = splitDocumentLines(tab.text);
+      const { lines, eol } = splitDocumentLines(liveTab.text);
       const rewrittenLines = rewritten.split(/\r?\n/);
 
       // Resolve live range from the frozen chunk snapshot first so prior edits/applies
@@ -518,7 +521,7 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
         }
       }
 
-      let beforeSnippet = tab.text;
+      let beforeSnippet = liveTab.text;
       let textAfter = rewrittenLines.join(eol);
       let paragraphNumber: number | undefined;
       let nextLineCount = rewrittenLines.length;
@@ -539,17 +542,19 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
         nextLineCount = nextLines.length;
         lineDelta = rewrittenLines.length - (endLine - startLine + 1);
       } else if (item.sourceText) {
-        const idx = tab.text.indexOf(item.sourceText);
+        const idx = liveTab.text.indexOf(item.sourceText);
         if (idx >= 0) {
           beforeSnippet = item.sourceText;
           textAfter =
-            tab.text.slice(0, idx) + rewritten + tab.text.slice(idx + item.sourceText.length);
-          paragraphNumber = tab.text.slice(0, idx).split("\n").length;
+            liveTab.text.slice(0, idx) +
+            rewritten +
+            liveTab.text.slice(idx + item.sourceText.length);
+          paragraphNumber = liveTab.text.slice(0, idx).split("\n").length;
           nextLineCount = splitDocumentLines(textAfter).lines.length;
         }
       }
 
-      if (textAfter === tab.text) {
+      if (textAfter === liveTab.text) {
         markRewriteApplied(path, [item.id]);
         toast.info(t("reader.rewriteNoChange"));
         return;
@@ -557,7 +562,7 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
 
       if (activeId) {
         try {
-          await api.writeProjectFile(activeId, path, textAfter, tab.encoding, tab.hadBom);
+          await api.writeProjectFile(activeId, path, textAfter, liveTab.encoding, liveTab.hadBom);
         } catch (err) {
           toast.error(t("reader.saveFailed"), { description: String(err) });
           return;
@@ -574,8 +579,10 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
         before: beforeSnippet,
         after: rewritten,
         paragraphNumber,
-        textBefore: tab.text,
+        textBefore: liveTab.text,
         textAfter,
+        chunkId: resolvedChunkIdx >= 0 ? item.chunkId : undefined,
+        rewriteItemId: item.id,
       });
       markRewriteApplied(path, [item.id]);
       toast.success(t("reader.rewriteApplied"));
@@ -584,7 +591,9 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
   );
 
   const applyAllCompleted = useCallback(async () => {
-    if (!tab || !path || !rewriteSession) return;
+    if (!path || !rewriteSession) return;
+    const liveTab = useReader.getState().getTabByPath(path) ?? tab;
+    if (!liveTab) return;
     const candidates = rewriteSession.items.filter(
       (it) => it.status === "done" && !it.applied && it.text.trim().length > 0,
     );
@@ -595,7 +604,7 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
     }
 
     const snap = useReaderChunks.getState().byPath[normalizeReaderPath(path)];
-    const { lines, eol } = splitDocumentLines(tab.text);
+    const { lines, eol } = splitDocumentLines(liveTab.text);
 
     // Resolve each candidate's live line span and sort descending so bottom-up splicing
     // never shifts earlier line indices.
@@ -652,6 +661,9 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
       before: string;
       after: string;
       paragraphNumber: number;
+      chunkIndex: number;
+      chunkId?: string;
+      rewriteItemId: string;
     }> = [];
 
     for (const entry of resolved) {
@@ -669,12 +681,15 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
           before,
           after: entry.rewritten,
           paragraphNumber: entry.startLine + 1,
+          chunkIndex: entry.chunkIndex,
+          chunkId: entry.chunkIndex >= 0 ? entry.item.chunkId : undefined,
+          rewriteItemId: entry.item.id,
         });
       }
     }
 
     const textAfter = nextLines.join(eol);
-    if (textAfter === tab.text) {
+    if (textAfter === liveTab.text) {
       markRewriteApplied(
         path,
         resolved.map((r) => r.item.id),
@@ -685,7 +700,7 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
 
     if (activeId) {
       try {
-        await api.writeProjectFile(activeId, path, textAfter, tab.encoding, tab.hadBom);
+        await api.writeProjectFile(activeId, path, textAfter, liveTab.encoding, liveTab.hadBom);
       } catch (err) {
         toast.error(t("reader.saveFailed"), { description: String(err) });
         return;
@@ -696,18 +711,24 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
       adjustChunksBatch(path, batchDeltas, nextLines.length);
     }
 
+    const snapAfter = useReaderChunks.getState().byPath[normalizeReaderPath(path)];
+
     // Append pendingDiffs in top-to-bottom order so hunk navigation flows naturally.
     const topDown = diffRecords.slice().reverse();
     const baseTs = Date.now();
     for (let i = 0; i < topDown.length; i += 1) {
       const rec = topDown[i];
+      const updatedStart =
+        rec.chunkIndex >= 0 ? snapAfter?.ranges[rec.chunkIndex]?.startLine : undefined;
       useReader.getState().appendPendingDiff(path, {
         id: `local-rewrite-${baseTs}-${i}-${Math.random().toString(36).slice(2, 5)}`,
         before: rec.before,
         after: rec.after,
-        paragraphNumber: rec.paragraphNumber,
-        textBefore: tab.text,
+        paragraphNumber: updatedStart != null ? updatedStart + 1 : rec.paragraphNumber,
+        textBefore: liveTab.text,
         textAfter,
+        chunkId: rec.chunkId,
+        rewriteItemId: rec.rewriteItemId,
       });
     }
 
@@ -870,7 +891,7 @@ export function ReaderWorkspace({ path, onOpenFile }: ReaderWorkspaceProps) {
           }}
           onChunked={() => {
             if (!chunked) {
-              if (path && tab) ensureChunkSnapshot(path, tab.text, chunkChars);
+              if (path && tab) resliceChunkSnapshot(path, tab.text, chunkChars);
               setPreview(false);
               setChunked(true);
             } else {

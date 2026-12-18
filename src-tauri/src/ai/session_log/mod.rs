@@ -1,27 +1,32 @@
-//! Session content log: one JSON file per session for development debugging.
+//! Session content log: one structured, deduplicated JSON document per session.
 //!
 //! This module is intentionally separate from [`crate::ai::token_log`]:
 //!
 //! - **Token stats** ([`crate::ai::token_log`]) records *numbers* into SQLite
 //!   for analytics/billing.
-//! - **Session log** (this module) records the *content* a session produced
-//!   — system settings, every message, every tool call/result, and errors —
-//!   into a local JSON file per session, so a developer can replay exactly
-//!   what happened while debugging.
+//! - **Session log** (this module) records the *content* a session produced —
+//!   session config, injected context, user prompts, LLM turns, nested tool
+//!   calls, and errors — into `Documents/MoYanAgent/logs/{session_id}.json`.
 //!
-//! Each session gets `Documents/MoYanAgent/logs/{session_id}.json`: a single
-//! pretty-printed JSON array of [`SessionLogEntry`]. Entries are kept lean —
-//! only the *new* content each step produced, never a replay of the whole
-//! prompt/history (that lives once in the `session_settings` entry and in the
-//! per-message / per-tool entries).
+//! ## Architecture (v2)
+//! - [`schema`]: Versioned document schema (`SessionLogDocument`), grouped by
+//!   conversation round with nested LLM steps and tool calls.
+//! - [`dedup`]: Content-addressed `blobs` pool (`sp_*`, `ctx_*`), minimal
+//!   per-round `config_changes` diffs, and structure-preserving JSON truncation.
+//! - [`store`]: In-memory LRU session cache + atomic writes, with transparent
+//!   reading/upgrading of legacy v1 flat JSON arrays.
+//! - [`trace`]: Projects v2 documents into flat [`SessionLogEntry`] rows for
+//!   the frontend Trace Panel.
 
-use std::fs::{self};
-use std::path::{Path, PathBuf};
+mod dedup;
+mod schema;
+mod store;
+mod trace;
+
+use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use ulid::Ulid;
+use serde_json::Value;
 
 use crate::ai::agent::tools::ToolResult;
 use crate::ai::chat::GenerateResponse;
@@ -30,98 +35,79 @@ use crate::ai::tokens::TokenUsage;
 use crate::data::db::now_ms;
 use crate::data::token_log::{rollback_scope_for_message, TokenLogRollbackScope};
 
-pub const KIND_SETTINGS: &str = "session_settings";
-pub const KIND_CONTEXT: &str = "context";
-pub const KIND_USER_MESSAGE: &str = "user_message";
-pub const KIND_ASSISTANT_TURN: &str = "assistant_turn";
-pub const KIND_TOOL_CALL: &str = "tool_call";
-pub const KIND_TURN_SUMMARY: &str = "turn_summary";
-pub const KIND_ERROR: &str = "error";
+use dedup::{
+    diff_config, effective_config, intern_context, parse_settings_into_config, sanitize_tool_value,
+};
+use store::{LoadedSessionLog, SessionLogStore};
+use trace::{document_to_trace_entries, ensure_round_index, format_ms_iso, upgrade_legacy_entries};
 
-const MAX_LOG_CHARS: usize = 16_384;
+use schema::{ErrorRecord, RoundRecord, StepRecord, ToolCallRecord, UsageRecord, UserInputRecord};
+pub use schema::{SessionLogDocument, SessionLogEntry, SessionSettingsSnapshot};
 
-/// One element in a session log file. `data` carries the kind-specific payload;
-/// the flat fields exist so rollback can filter entries without parsing `data`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionLogEntry {
-    pub id: String,
-    /// Creation time in ms (mirrors `created_at` used by rollback scope).
-    pub ts: i64,
-    pub kind: String,
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_index: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<i64>,
-    pub data: Value,
-}
-
-/// Writes human-debuggable session content to a per-session JSON file.
+/// Writes deduplicated, human-debuggable session logs to per-session JSON files.
 pub struct SessionLogger {
-    logs_dir: PathBuf,
-    write_lock: Mutex<()>,
+    store: Mutex<SessionLogStore>,
 }
 
 impl SessionLogger {
     pub fn new(logs_dir: PathBuf) -> Self {
         Self {
-            logs_dir,
-            write_lock: Mutex::new(()),
+            store: Mutex::new(SessionLogStore::new(logs_dir)),
         }
     }
 
-    /// Snapshot of the effective session/system settings at generation start.
-    pub fn log_settings(&self, ctx: &LogContext, settings: Value) {
-        let mut entry = base_entry(KIND_SETTINGS, ctx);
-        entry.data = settings;
-        self.append(entry);
+    /// Record effective session/system settings at generation start.
+    ///
+    /// System prompts are interned once into `blobs` (`sp_*`), and rounds after
+    /// the first only record `config_changes` if something actually changed.
+    pub fn log_settings(&self, ctx: &LogContext, settings: impl Into<Value>) {
+        let raw: Value = settings.into();
+        self.mutate_session(ctx, move |doc, round_idx, _ts| {
+            let (cfg, regen) = parse_settings_into_config(doc, raw);
+            if regen {
+                doc.rounds[round_idx].regenerate = true;
+            }
+            if doc.config.is_none() {
+                doc.config = Some(cfg);
+            } else {
+                let prev = effective_config(doc, Some(round_idx));
+                doc.rounds[round_idx].config_changes = diff_config(&prev, &cfg);
+            }
+        });
     }
 
-    /// Injected context for a turn (project rules, context summary, role board, etc.).
+    /// Record injected context for a turn (project rules, context summary, role board, etc.).
+    ///
+    /// Identical `(source, content)` payloads are deduplicated in `blobs` (`ctx_*`),
+    /// and each round only stores lightweight references in `context_refs`.
     pub fn log_context(&self, ctx: &LogContext, source: &str, label: &str, content: &str) {
         if content.trim().is_empty() {
             return;
         }
-        let mut entry = base_entry(KIND_CONTEXT, ctx);
-        let (preview, truncated) = truncate_str_chars(content, MAX_LOG_CHARS);
-        let mut data = json!({
-            "source": source,
-            "label": label,
-            "content": preview,
+        let source = source.to_string();
+        let label = label.to_string();
+        let content = content.to_string();
+        self.mutate_session(ctx, move |doc, round_idx, _ts| {
+            let key = intern_context(doc, &source, &label, &content);
+            let refs = &mut doc.rounds[round_idx].context_refs;
+            if !refs.contains(&key) {
+                refs.push(key);
+            }
         });
-        if truncated {
-            data["truncated"] = json!(true);
-        }
-        entry.data = data;
-        self.append(entry);
     }
 
-    /// A user message (prompt + attachment placeholders).
+    /// Record the user message for this round (prompt + attachment placeholders).
     pub fn log_user_message(&self, ctx: &LogContext, text: &str, attachments: Vec<Value>) {
-        let mut entry = base_entry(KIND_USER_MESSAGE, ctx);
-        let mut data = json!({ "text": text });
-        if !attachments.is_empty() {
-            data["attachments"] = Value::Array(attachments);
-        }
-        entry.data = data;
-        self.append(entry);
+        let text = text.to_string();
+        self.mutate_session(ctx, move |doc, round_idx, _ts| {
+            doc.rounds[round_idx].user = Some(UserInputRecord { text, attachments });
+        });
     }
 
-    /// One model turn — records visible text, reasoning, generated media,
-    /// tool call names, token usage, and timing. Pure tool-call turns are
-    /// included so the execution trace captures every model round-trip.
+    /// Record one LLM round-trip inside the current round.
+    ///
+    /// Model/provider/agent fields are only serialized on the step when they
+    /// differ from the round's effective configuration.
     #[allow(clippy::too_many_arguments)]
     pub fn log_assistant_turn(
         &self,
@@ -133,53 +119,62 @@ impl SessionLogger {
         started_at: i64,
         duration_ms: i64,
     ) {
-        let text = response.text.as_deref().unwrap_or("");
-        let thinking = response.thinking_content.as_deref().unwrap_or("");
-        let mut entry = base_entry(KIND_ASSISTANT_TURN, ctx);
-        entry.turn_index = Some(turn_index as i64);
-        entry.started_at = Some(started_at);
-        entry.duration_ms = Some(duration_ms.max(0));
-        let mut data = json!({
-            "model": model,
-            "provider": provider,
-            "usage": {
-                "prompt_tokens": response.usage.prompt_tokens,
-                "completion_tokens": response.usage.completion_tokens,
-                "total_tokens": response.usage.total_tokens,
-                "cache_read_tokens": response.usage.cache_read_tokens,
-                "cache_write_tokens": response.usage.cache_write_tokens,
-            },
+        let model = model.to_string();
+        let provider = provider.to_string();
+        let agent_id = ctx.agent_id.clone();
+        let agent_type = ctx.agent_type.clone();
+        let text = response
+            .text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let thinking = response
+            .thinking_content
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let usage = UsageRecord::from_token_usage(&response.usage);
+        let requested_tools: Vec<String> = response
+            .tool_calls
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let images: Vec<String> = response
+            .images
+            .iter()
+            .map(|i| format!("<image {} bytes, {}>", i.bytes.len(), i.mime))
+            .collect();
+        let videos: Vec<String> = response
+            .videos
+            .iter()
+            .map(|v| format!("<video {} bytes, {}>", v.bytes.len(), v.mime))
+            .collect();
+        let duration_ms = duration_ms.max(0);
+
+        self.mutate_session(ctx, move |doc, round_idx, _ts| {
+            let eff = effective_config(doc, Some(round_idx + 1));
+            let step = StepRecord {
+                turn: turn_index,
+                started_at,
+                duration_ms,
+                model: (eff.model.as_deref() != Some(model.as_str())).then_some(model),
+                provider: (eff.provider.as_deref() != Some(provider.as_str())).then_some(provider),
+                agent_id,
+                agent_type: agent_type
+                    .filter(|a| eff.agent_type.as_deref() != Some(a.as_str())),
+                usage,
+                thinking,
+                text,
+                images,
+                videos,
+                requested_tools,
+                tools: Vec::new(),
+            };
+            doc.rounds[round_idx].steps.push(step);
         });
-        if !text.is_empty() {
-            data["text"] = json!(text);
-        }
-        if !thinking.is_empty() {
-            data["thinking"] = json!(thinking);
-        }
-        if !response.tool_calls.is_empty() {
-            let names: Vec<&str> = response.tool_calls.iter().map(|c| c.name.as_str()).collect();
-            data["tool_calls"] = json!(names);
-        }
-        if !response.images.is_empty() {
-            data["images"] = json!(response
-                .images
-                .iter()
-                .map(|i| format!("<image {} bytes, {}>", i.bytes.len(), i.mime))
-                .collect::<Vec<_>>());
-        }
-        if !response.videos.is_empty() {
-            data["videos"] = json!(response
-                .videos
-                .iter()
-                .map(|v| format!("<video {} bytes, {}>", v.bytes.len(), v.mime))
-                .collect::<Vec<_>>());
-        }
-        entry.data = data;
-        self.append(entry);
     }
 
-    /// One tool invocation. Logs the input, timing, and output (truncated when
-    /// overly large) for both success and error outcomes.
+    /// Record one tool invocation, nested inside the active LLM step.
     pub fn log_tool_call(
         &self,
         ctx: &LogContext,
@@ -189,71 +184,98 @@ impl SessionLogger {
         started_at: i64,
         duration_ms: i64,
     ) {
-        let mut entry = base_entry(KIND_TOOL_CALL, ctx);
-        entry.tool_name = Some(tool_name.to_string());
-        entry.started_at = Some(started_at);
-        entry.duration_ms = Some(duration_ms.max(0));
-        let (output_val, truncated) = truncate_value_for_log(&result.content, MAX_LOG_CHARS);
-        let mut data = json!({
-            "input": input,
-            "output": output_val,
+        let name = tool_name.to_string();
+        let (clean_input, in_cut) = sanitize_tool_value(input);
+        let (clean_output, out_cut) = sanitize_tool_value(&result.content);
+        let is_error = result.is_error;
+        let truncated = in_cut || out_cut;
+        let duration_ms = duration_ms.max(0);
+        let agent_id = ctx.agent_id.clone();
+
+        self.mutate_session(ctx, move |doc, round_idx, _ts| {
+            let tool = ToolCallRecord {
+                name,
+                started_at,
+                duration_ms,
+                input: clean_input,
+                output: clean_output,
+                is_error,
+                truncated,
+            };
+            let round = &mut doc.rounds[round_idx];
+            if let Some(step) = round.steps.last_mut() {
+                // Once actual tool records are attached, drop redundant `requested_tools`.
+                step.requested_tools.clear();
+                step.tools.push(tool);
+            } else {
+                round.steps.push(StepRecord {
+                    turn: 1,
+                    started_at,
+                    duration_ms: 0,
+                    model: None,
+                    provider: None,
+                    agent_id,
+                    agent_type: None,
+                    usage: None,
+                    thinking: None,
+                    text: None,
+                    images: Vec::new(),
+                    videos: Vec::new(),
+                    requested_tools: Vec::new(),
+                    tools: vec![tool],
+                });
+            }
         });
-        if truncated {
-            data["truncated"] = json!(true);
-        }
-        if result.is_error {
-            data["is_error"] = json!(true);
-            data["error"] = data["output"].clone();
-        }
-        entry.data = data;
-        self.append(entry);
     }
 
-    /// End-of-turn marker for a persisted assistant message.
+    /// Mark end-of-round completion with persisted assistant `message_id` and usage.
     pub fn log_turn_summary(
         &self,
         ctx: &LogContext,
         message_id: &str,
-        model: &str,
-        provider: &str,
+        _model: &str,
+        _provider: &str,
         usage: &TokenUsage,
     ) {
-        let mut entry = base_entry(KIND_TURN_SUMMARY, ctx);
-        entry.message_id = Some(message_id.to_string());
-        entry.data = json!({
-            "model": model,
-            "provider": provider,
-            "usage": {
-                "prompt_tokens": usage.prompt_tokens,
-                "completion_tokens": usage.completion_tokens,
-                "total_tokens": usage.total_tokens,
-            },
-        });
-        self.append(entry);
-    }
-
-    /// A generation failure. Captured so the debug log shows the error too.
-    pub fn log_error(&self, ctx: &LogContext, message: &str) {
-        let mut entry = base_entry(KIND_ERROR, ctx);
-        entry.data = json!({ "message": message });
-        self.append(entry);
-    }
-
-    /// Remove the on-disk log when a session is deleted.
-    pub fn delete_session_log(&self, session_id: &str) {
-        let _guard = match self.write_lock.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        let path = session_log_path(&self.logs_dir, session_id);
-        if path.exists() {
-            if let Err(e) = fs::remove_file(&path) {
-                eprintln!("[session_log] delete session log failed: {e}");
+        let message_id = message_id.to_string();
+        let usage = UsageRecord::from_token_usage(usage);
+        self.mutate_session(ctx, move |doc, round_idx, ts| {
+            let round = &mut doc.rounds[round_idx];
+            round.message_id = Some(message_id);
+            if usage.is_some() {
+                round.usage = usage;
             }
+            let elapsed = ts.saturating_sub(round.ts);
+            if elapsed > 0 {
+                round.duration_ms = Some(elapsed);
+            }
+        });
+    }
+
+    /// Record a generation failure inside the current round.
+    pub fn log_error(&self, ctx: &LogContext, message: &str) {
+        let message = message.to_string();
+        self.mutate_session(ctx, move |doc, round_idx, ts| {
+            doc.rounds[round_idx].errors.push(ErrorRecord {
+                ts,
+                time: format_ms_iso(ts),
+                message,
+            });
+        });
+    }
+
+    /// Remove the on-disk log and evict cache when a session is deleted.
+    pub fn delete_session_log(&self, session_id: &str) {
+        let Ok(mut store) = self.store.lock() else {
+            return;
+        };
+        if let Err(e) = store.delete(session_id) {
+            eprintln!("[session_log] delete session log failed: {e}");
         }
     }
 
-    /// Trim the session log from `message_id` onward (resend / delete branch).
+    /// Trim the session log from `message_id` onward (resend / delete branch),
+    /// garbage-collecting any blobs that are no longer referenced.
     pub fn rollback_from_message(
         &self,
         conn: &crate::data::db::DbConn,
@@ -263,138 +285,116 @@ impl SessionLogger {
         let Ok(Some(scope)) = rollback_scope_for_message(conn, session_id, message_id) else {
             return;
         };
-        let _guard = match self.write_lock.lock() {
-            Ok(g) => g,
-            Err(_) => return,
+        self.rollback_with_scope(session_id, &scope);
+    }
+
+    /// Apply a [`TokenLogRollbackScope`] directly (also used by tests).
+    pub fn rollback_with_scope(&self, session_id: &str, scope: &TokenLogRollbackScope) {
+        let Ok(mut store) = self.store.lock() else {
+            return;
         };
-        if let Err(e) = rewrite_session_json(&self.logs_dir, session_id, |entry| {
-            !should_drop_entry(entry, &scope)
-        }) {
+        let path = store.path_for(session_id);
+        if !path.exists() {
+            store.evict(session_id);
+            return;
+        }
+        let now_iso = format_ms_iso(now_ms());
+        let doc = store.get_or_load_mut(session_id, &now_iso, upgrade_legacy_entries);
+
+        doc.rounds.retain(|round| !should_drop_round(round, scope));
+        // Re-index remaining rounds cleanly (1..=N).
+        for (i, round) in doc.rounds.iter_mut().enumerate() {
+            round.index = i + 1;
+        }
+        if doc.rounds.is_empty() {
+            doc.config = None;
+            doc.blobs.clear();
+        } else {
+            doc.gc_blobs();
+        }
+        doc.updated_at = now_iso;
+        doc.recompute_summary();
+
+        if let Err(e) = store.flush(session_id) {
             eprintln!("[session_log] rollback failed: {e}");
         }
     }
 
-    /// Read every trace entry recorded for `session_id` in chronological order.
+    /// Read the structured v2 document for `session_id` (upgrading legacy v1 on
+    /// the fly if needed).
+    #[allow(dead_code)]
+    pub fn read_document(&self, session_id: &str) -> Option<SessionLogDocument> {
+        if session_id.trim().is_empty() {
+            return None;
+        }
+        let Ok(store) = self.store.lock() else {
+            return None;
+        };
+        match store.load_for_read(session_id) {
+            LoadedSessionLog::V2(doc) => Some(doc),
+            LoadedSessionLog::LegacyV1(entries) => {
+                Some(upgrade_legacy_entries(session_id, entries, &format_ms_iso(now_ms())))
+            }
+            LoadedSessionLog::Empty => None,
+        }
+    }
+
+    /// Read trace entries for `session_id` in chronological order for the
+    /// frontend Trace Panel.
     pub fn read_session(&self, session_id: &str) -> Vec<SessionLogEntry> {
         if session_id.trim().is_empty() {
             return Vec::new();
         }
-        let _guard = match self.write_lock.lock() {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
+        let Ok(store) = self.store.lock() else {
+            return Vec::new();
         };
-        read_entries(&session_log_path(&self.logs_dir, session_id))
+        match store.load_for_read(session_id) {
+            LoadedSessionLog::V2(doc) => document_to_trace_entries(&doc),
+            LoadedSessionLog::LegacyV1(entries) => entries,
+            LoadedSessionLog::Empty => Vec::new(),
+        }
     }
 
-    fn append(&self, entry: SessionLogEntry) {
-        if entry.session_id.is_empty() {
+    fn mutate_session(
+        &self,
+        ctx: &LogContext,
+        update: impl FnOnce(&mut SessionLogDocument, usize, i64),
+    ) {
+        let Some(session_id) = ctx.session_id.as_deref().filter(|s| !s.is_empty()) else {
             eprintln!("[session_log] skipped write: missing session_id");
             return;
-        }
-        let _guard = match self.write_lock.lock() {
-            Ok(g) => g,
-            Err(_) => return,
         };
-        if let Err(e) = append_session_json(&self.logs_dir, entry) {
+        let Ok(mut store) = self.store.lock() else {
+            return;
+        };
+        let ts = now_ms();
+        let now_iso = format_ms_iso(ts);
+        let doc = store.get_or_load_mut(session_id, &now_iso, upgrade_legacy_entries);
+        let round_idx = ensure_round_index(doc, ctx.correlation_id.as_deref(), ts);
+
+        update(doc, round_idx, ts);
+
+        doc.updated_at = now_iso;
+        doc.recompute_summary();
+
+        if let Err(e) = store.flush(session_id) {
             eprintln!("[session_log] write failed: {e}");
         }
     }
 }
 
-fn base_entry(kind: &str, ctx: &LogContext) -> SessionLogEntry {
-    SessionLogEntry {
-        id: Ulid::new().to_string(),
-        ts: now_ms(),
-        kind: kind.to_string(),
-        session_id: ctx.session_id.clone().unwrap_or_default(),
-        correlation_id: ctx.correlation_id.clone(),
-        message_id: None,
-        agent_id: ctx.agent_id.clone(),
-        agent_type: ctx.agent_type.clone(),
-        turn_index: None,
-        tool_name: None,
-        started_at: None,
-        duration_ms: None,
-        data: Value::Null,
-    }
-}
-
-fn truncate_str_chars(s: &str, max_chars: usize) -> (String, bool) {
-    if s.chars().count() <= max_chars {
-        return (s.to_string(), false);
-    }
-    let truncated: String = s.chars().take(max_chars).collect();
-    (format!("{truncated}\n...[truncated]"), true)
-}
-
-fn truncate_value_for_log(val: &Value, max_chars: usize) -> (Value, bool) {
-    let serialized = serde_json::to_string_pretty(val).unwrap_or_default();
-    if serialized.chars().count() <= max_chars {
-        return (val.clone(), false);
-    }
-    let (preview, _) = truncate_str_chars(&serialized, max_chars);
-    (Value::String(preview), true)
-}
-
-fn session_log_path(logs_dir: &Path, session_id: &str) -> PathBuf {
-    logs_dir.join(format!("{session_id}.json"))
-}
-
-fn read_entries(path: &Path) -> Vec<SessionLogEntry> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<SessionLogEntry>>(&raw).unwrap_or_default()
-}
-
-fn write_entries(path: &Path, entries: &[SessionLogEntry]) -> std::io::Result<()> {
-    let data = serde_json::to_string_pretty(entries).unwrap_or_else(|_| "[]".into());
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(tmp, path)?;
-    Ok(())
-}
-
-fn append_session_json(logs_dir: &Path, entry: SessionLogEntry) -> std::io::Result<()> {
-    fs::create_dir_all(logs_dir)?;
-    let path = session_log_path(logs_dir, &entry.session_id);
-    let mut entries = read_entries(&path);
-    entries.push(entry);
-    write_entries(&path, &entries)
-}
-
-fn rewrite_session_json(
-    logs_dir: &Path,
-    session_id: &str,
-    keep: impl Fn(&SessionLogEntry) -> bool,
-) -> std::io::Result<()> {
-    let path = session_log_path(logs_dir, session_id);
-    if !path.exists() {
-        return Ok(());
-    }
-    let kept: Vec<SessionLogEntry> = read_entries(&path)
-        .into_iter()
-        .filter(|e| keep(e))
-        .collect();
-    if kept.is_empty() {
-        let _ = fs::remove_file(&path);
-        return Ok(());
-    }
-    write_entries(&path, &kept)
-}
-
-/// Mirror of the token-log rollback: drop this message and everything
-/// chronologically after it.
-pub fn should_drop_entry(entry: &SessionLogEntry, scope: &TokenLogRollbackScope) -> bool {
-    if entry.ts >= scope.pivot_created_at {
+/// Mirror of token-log rollback for v2 rounds: drop a round if its timestamp is
+/// at or after the pivot, or if its `correlation_id` / `message_id` is in scope.
+pub fn should_drop_round(round: &RoundRecord, scope: &TokenLogRollbackScope) -> bool {
+    if round.ts >= scope.pivot_created_at {
         return true;
     }
-    if let Some(ref cid) = entry.correlation_id {
+    if let Some(ref cid) = round.correlation_id {
         if scope.user_message_ids.contains(cid) {
             return true;
         }
     }
-    if let Some(ref mid) = entry.message_id {
+    if let Some(ref mid) = round.message_id {
         if scope.assistant_message_ids.contains(mid) {
             return true;
         }
@@ -405,85 +405,137 @@ pub fn should_drop_entry(entry: &SessionLogEntry, scope: &TokenLogRollbackScope)
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::fs;
 
+    use serde_json::json;
+    use ulid::Ulid;
+
+    use super::schema::{
+        KIND_ASSISTANT_TURN, KIND_CONTEXT, KIND_SETTINGS, KIND_TOOL_CALL, SCHEMA_VERSION,
+    };
     use super::*;
 
-    #[test]
-    fn drop_entry_by_pivot_timestamp() {
-        let scope = TokenLogRollbackScope {
-            pivot_created_at: 100,
-            user_message_ids: HashSet::new(),
-            assistant_message_ids: HashSet::new(),
-        };
-        let mut entry = base_entry(
-            KIND_ASSISTANT_TURN,
-            &LogContext {
-                session_id: Some("s".into()),
-                correlation_id: None,
-                agent_id: None,
-                agent_type: None,
-            },
-        );
-        entry.ts = 100;
-        assert!(should_drop_entry(&entry, &scope));
-        entry.ts = 99;
-        assert!(!should_drop_entry(&entry, &scope));
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("moyan_session_log_{tag}_{}", Ulid::new()))
+    }
+
+    fn make_ctx(session_id: &str, corr: &str) -> LogContext {
+        LogContext {
+            session_id: Some(session_id.into()),
+            correlation_id: Some(corr.into()),
+            agent_id: None,
+            agent_type: Some("general-purpose".into()),
+        }
     }
 
     #[test]
-    fn drop_entry_by_correlation_id() {
-        let scope = TokenLogRollbackScope {
-            pivot_created_at: 1000,
-            user_message_ids: HashSet::from(["u1".into()]),
-            assistant_message_ids: HashSet::new(),
-        };
-        let mut entry = base_entry(
-            KIND_TOOL_CALL,
-            &LogContext {
-                session_id: Some("s".into()),
-                correlation_id: Some("u1".into()),
-                agent_id: None,
-                agent_type: None,
-            },
-        );
-        entry.ts = 50;
-        assert!(should_drop_entry(&entry, &scope));
-    }
-
-    #[test]
-    fn legacy_json_entry_without_timing_deserializes() {
-        let legacy = r#"[{
-            "id": "e1",
-            "ts": 1700000000000,
-            "kind": "assistant_turn",
-            "session_id": "s1",
-            "turn_index": 1,
-            "data": { "model": "gpt-4o", "provider": "openai", "text": "hello" }
-        }]"#;
-        let parsed: Vec<SessionLogEntry> = serde_json::from_str(legacy).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].started_at, None);
-        assert_eq!(parsed[0].duration_ms, None);
-    }
-
-    #[test]
-    fn logger_records_and_reads_trace_with_timing_and_context() {
-        let dir = std::env::temp_dir().join(format!("moyan_trace_test_{}", Ulid::new()));
+    fn deduplicates_system_prompt_and_contexts_across_rounds() {
+        let dir = temp_dir("dedup");
         let logger = SessionLogger::new(dir.clone());
-        let ctx = LogContext {
-            session_id: Some("sess_1".into()),
-            correlation_id: Some("msg_u1".into()),
-            agent_id: Some("agent_1".into()),
-            agent_type: Some("main".into()),
-        };
+        let big_prompt = "You are an expert writer. ".repeat(500);
+        let summary_ctx = "<context-summary>Chapter 1 happened.</context-summary>";
 
-        logger.log_context(&ctx, "project_rules", "项目规则", "rule body");
+        // Round 1
+        let r1 = make_ctx("s1", "u1");
+        logger.log_settings(
+            &r1,
+            SessionSettingsSnapshot {
+                system_prompt: big_prompt.clone(),
+                model: "gemini-4".into(),
+                provider: "vertex".into(),
+                agent_type: "general-purpose".into(),
+                thinking_enabled: Some(true),
+                thinking_effort: Some("medium".into()),
+                ..Default::default()
+            },
+        );
+        logger.log_user_message(&r1, "Write chapter 2", vec![]);
+        logger.log_context(&r1, "context_summary", "上下文摘要", summary_ctx);
+
+        // Round 2: identical settings and identical context!
+        let r2 = make_ctx("s1", "u2");
+        logger.log_settings(
+            &r2,
+            SessionSettingsSnapshot {
+                system_prompt: big_prompt.clone(),
+                model: "gemini-4".into(),
+                provider: "vertex".into(),
+                agent_type: "general-purpose".into(),
+                thinking_enabled: Some(true),
+                thinking_effort: Some("medium".into()),
+                ..Default::default()
+            },
+        );
+        logger.log_user_message(&r2, "Fix opening", vec![]);
+        logger.log_context(&r2, "context_summary", "上下文摘要", summary_ctx);
+
+        // Round 3: only model changed — system prompt still unchanged!
+        let r3 = make_ctx("s1", "u3");
+        logger.log_settings(
+            &r3,
+            SessionSettingsSnapshot {
+                system_prompt: big_prompt.clone(),
+                model: "claude-sonnet".into(),
+                provider: "anthropic".into(),
+                agent_type: "general-purpose".into(),
+                thinking_enabled: Some(true),
+                thinking_effort: Some("medium".into()),
+                ..Default::default()
+            },
+        );
+        logger.log_user_message(&r3, "Polish dialogue", vec![]);
+
+        let doc = logger.read_document("s1").expect("document exists");
+        assert_eq!(doc.schema_version, SCHEMA_VERSION);
+        assert_eq!(doc.rounds.len(), 3);
+        // Only ONE system_prompt blob and ONE context blob!
+        assert_eq!(doc.blobs.len(), 2);
+        assert!(doc.blobs.contains_key("sp_1"));
+        assert!(doc.blobs.contains_key("ctx_1"));
+
+        // Round 1 sets baseline config (no config_changes).
+        assert!(doc.rounds[0].config_changes.is_none());
+        // Round 2 had zero config changes!
+        assert!(doc.rounds[1].config_changes.is_none());
+        // Round 3 only records model + provider diff, NOT system_prompt!
+        let patch = doc.rounds[2].config_changes.as_ref().expect("round 3 diff");
+        assert_eq!(patch.get("model"), Some(&json!("claude-sonnet")));
+        assert_eq!(patch.get("provider"), Some(&json!("anthropic")));
+        assert!(!patch.contains_key("system_prompt_ref"));
+
+        // Trace projection: settings emitted on round 1 and round 3 only; context emitted once.
+        let trace = logger.read_session("s1");
+        let settings_rows: Vec<_> = trace.iter().filter(|e| e.kind == KIND_SETTINGS).collect();
+        let context_rows: Vec<_> = trace.iter().filter(|e| e.kind == KIND_CONTEXT).collect();
+        assert_eq!(settings_rows.len(), 2);
+        assert!(settings_rows[0].data.get("system_prompt").is_some());
+        assert!(settings_rows[1].data.get("system_prompt").is_none());
+        assert_eq!(context_rows.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nests_tool_calls_inside_steps_and_truncates_large_fields_in_place() {
+        let dir = temp_dir("steps");
+        let logger = SessionLogger::new(dir.clone());
+        let ctx = make_ctx("s1", "u1");
+
+        logger.log_settings(
+            &ctx,
+            SessionSettingsSnapshot {
+                model: "claude-3-7".into(),
+                provider: "anthropic".into(),
+                agent_type: "general-purpose".into(),
+                ..Default::default()
+            },
+        );
         logger.log_user_message(&ctx, "你好", vec![]);
 
         let mut resp = GenerateResponse::default();
         resp.tool_calls.push(crate::ai::chat::ProviderToolCall::new(
             "tc1",
-            "Read",
+            "Edit",
             json!({ "path": "a.md" }),
         ));
         resp.usage = TokenUsage {
@@ -492,68 +544,170 @@ mod tests {
             total_tokens: Some(120),
             ..Default::default()
         };
-        // Pure tool-call turn (empty text & thinking) must still be recorded.
         logger.log_assistant_turn(&ctx, 1, "claude-3-7", "anthropic", &resp, 1000, 250);
 
-        let tool_res = ToolResult::ok(json!({ "content": "ok" }));
-        logger.log_tool_call(&ctx, "Read", &json!({ "path": "a.md" }), &tool_res, 1250, 40);
+        let huge_body = "x".repeat(10_000);
+        let tool_in = json!({ "path": "a.md", "new_str": huge_body });
+        let tool_res = ToolResult::ok(json!({ "status": "ok" }));
+        logger.log_tool_call(&ctx, "Edit", &tool_in, &tool_res, 1250, 40);
 
-        let entries = logger.read_session("sess_1");
-        assert_eq!(entries.len(), 4);
-        assert_eq!(entries[0].kind, KIND_CONTEXT);
-        assert_eq!(entries[2].kind, KIND_ASSISTANT_TURN);
-        assert_eq!(entries[2].started_at, Some(1000));
-        assert_eq!(entries[2].duration_ms, Some(250));
-        assert_eq!(entries[2].data["usage"]["total_tokens"], json!(120));
-        assert_eq!(entries[2].data["tool_calls"], json!(["Read"]));
-        assert_eq!(entries[3].kind, KIND_TOOL_CALL);
-        assert_eq!(entries[3].duration_ms, Some(40));
-        assert_eq!(entries[3].data["output"]["content"], json!("ok"));
+        let doc = logger.read_document("s1").unwrap();
+        assert_eq!(doc.summary.llm_calls, 1);
+        assert_eq!(doc.summary.tool_calls, 1);
+        let step = &doc.rounds[0].steps[0];
+        // Model/provider match session config so they are omitted on the step.
+        assert!(step.model.is_none());
+        assert!(step.provider.is_none());
+        // Tool call is nested inside step and keeps structured JSON keys!
+        assert_eq!(step.tools.len(), 1);
+        assert!(step.tools[0].truncated);
+        assert_eq!(step.tools[0].input["path"], json!("a.md"));
+        assert!(step.tools[0].input["new_str"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated"));
+
+        // Trace projection still produces both assistant_turn and tool_call with resolved model.
+        let trace = logger.read_session("s1");
+        let turn = trace.iter().find(|e| e.kind == KIND_ASSISTANT_TURN).unwrap();
+        let tool = trace.iter().find(|e| e.kind == KIND_TOOL_CALL).unwrap();
+        assert_eq!(turn.data["model"], json!("claude-3-7"));
+        assert_eq!(turn.data["tool_calls"], json!(["Edit"]));
+        assert_eq!(tool.tool_name.as_deref(), Some("Edit"));
+        assert_eq!(tool.duration_ms, Some(40));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn rollback_by_user_correlation_id_clears_previous_retry_attempts() {
-        let dir = std::env::temp_dir().join(format!("moyan_trace_rollback_{}", Ulid::new()));
+    fn rollback_drops_rounds_and_garbage_collects_orphan_blobs() {
+        let dir = temp_dir("rollback");
         let logger = SessionLogger::new(dir.clone());
-        let turn1 = LogContext {
-            session_id: Some("sess_1".into()),
-            correlation_id: Some("u1".into()),
-            agent_id: None,
-            agent_type: Some("general-purpose".into()),
-        };
-        let turn2 = LogContext {
-            session_id: Some("sess_1".into()),
-            correlation_id: Some("u2".into()),
-            agent_id: None,
-            agent_type: Some("general-purpose".into()),
-        };
 
-        logger.log_settings(&turn1, json!({ "model": "m1" }));
-        logger.log_user_message(&turn1, "turn 1", vec![]);
-        logger.log_settings(&turn2, json!({ "model": "m1" }));
-        logger.log_user_message(&turn2, "turn 2 attempt 1", vec![]);
-        logger.log_error(&turn2, "HTTP 429");
+        let r1 = make_ctx("s1", "u1");
+        logger.log_settings(
+            &r1,
+            SessionSettingsSnapshot {
+                system_prompt: "prompt v1".into(),
+                model: "m1".into(),
+                ..Default::default()
+            },
+        );
+        logger.log_user_message(&r1, "turn 1", vec![]);
+
+        let r2 = make_ctx("s1", "u2");
+        logger.log_settings(
+            &r2,
+            SessionSettingsSnapshot {
+                system_prompt: "prompt v2".into(),
+                model: "m1".into(),
+                ..Default::default()
+            },
+        );
+        logger.log_context(&r2, "dynamic_context", "动态上下文", "only in round 2");
+        logger.log_user_message(&r2, "turn 2 attempt 1", vec![]);
+        logger.log_error(&r2, "HTTP 429");
 
         let scope = TokenLogRollbackScope {
             pivot_created_at: i64::MAX,
             user_message_ids: HashSet::from(["u2".into()]),
             assistant_message_ids: HashSet::new(),
         };
-        rewrite_session_json(&dir, "sess_1", |entry| !should_drop_entry(entry, &scope)).unwrap();
+        logger.rollback_with_scope("s1", &scope);
 
-        logger.log_settings(&turn2, json!({ "model": "m1", "regenerate": true }));
-        logger.log_user_message(&turn2, "turn 2 attempt 2", vec![]);
-
-        let entries = logger.read_session("sess_1");
-        assert_eq!(entries.len(), 4);
-        assert_eq!(entries[0].correlation_id.as_deref(), Some("u1"));
-        assert_eq!(entries[1].correlation_id.as_deref(), Some("u1"));
-        assert_eq!(entries[2].correlation_id.as_deref(), Some("u2"));
-        assert_eq!(entries[3].correlation_id.as_deref(), Some("u2"));
-        assert_eq!(entries[3].data["text"], json!("turn 2 attempt 2"));
+        let doc = logger.read_document("s1").unwrap();
+        assert_eq!(doc.rounds.len(), 1);
+        assert_eq!(doc.rounds[0].correlation_id.as_deref(), Some("u1"));
+        // Orphan blobs `sp_2` and `ctx_1` from rolled-back round 2 must be GC'd.
+        assert_eq!(doc.blobs.len(), 1);
+        assert!(doc.blobs.contains_key("sp_1"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_and_upgrades_legacy_v1_array_seamlessly() {
+        let dir = temp_dir("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = r#"[
+            {
+                "id": "e1",
+                "ts": 1700000000000,
+                "kind": "session_settings",
+                "session_id": "s_old",
+                "correlation_id": "u1",
+                "data": { "system_prompt": "hello sys", "model": "gpt-4o", "provider": "openai" }
+            },
+            {
+                "id": "e2",
+                "ts": 1700000001000,
+                "kind": "assistant_turn",
+                "session_id": "s_old",
+                "correlation_id": "u1",
+                "turn_index": 1,
+                "data": { "model": "gpt-4o", "provider": "openai", "text": "hello" }
+            }
+        ]"#;
+        fs::write(dir.join("s_old.json"), legacy).unwrap();
+
+        let logger = SessionLogger::new(dir.clone());
+        // Direct read_session returns legacy entries cleanly.
+        let trace = logger.read_session("s_old");
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[1].data["text"], json!("hello"));
+
+        // Appending a new round upgrades the file to v2 with dedup intact.
+        let r2 = make_ctx("s_old", "u2");
+        logger.log_settings(
+            &r2,
+            SessionSettingsSnapshot {
+                system_prompt: "hello sys".into(),
+                model: "gpt-4o".into(),
+                provider: "openai".into(),
+                ..Default::default()
+            },
+        );
+        logger.log_user_message(&r2, "follow-up", vec![]);
+
+        let doc = logger.read_document("s_old").unwrap();
+        assert_eq!(doc.schema_version, SCHEMA_VERSION);
+        assert_eq!(doc.rounds.len(), 2);
+        assert_eq!(doc.blobs.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_round_by_pivot_timestamp_and_message_id() {
+        let mut round = RoundRecord {
+            index: 1,
+            correlation_id: Some("u1".into()),
+            message_id: Some("a1".into()),
+            ts: 100,
+            time: String::new(),
+            duration_ms: None,
+            regenerate: false,
+            config_changes: None,
+            context_refs: Vec::new(),
+            user: None,
+            steps: Vec::new(),
+            usage: None,
+            errors: Vec::new(),
+        };
+        let ts_scope = TokenLogRollbackScope {
+            pivot_created_at: 100,
+            user_message_ids: HashSet::new(),
+            assistant_message_ids: HashSet::new(),
+        };
+        assert!(should_drop_round(&round, &ts_scope));
+        round.ts = 99;
+        assert!(!should_drop_round(&round, &ts_scope));
+
+        let mid_scope = TokenLogRollbackScope {
+            pivot_created_at: 1000,
+            user_message_ids: HashSet::new(),
+            assistant_message_ids: HashSet::from(["a1".into()]),
+        };
+        assert!(should_drop_round(&round, &mid_scope));
     }
 }

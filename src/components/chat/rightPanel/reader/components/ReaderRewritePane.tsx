@@ -120,6 +120,21 @@ export function ReaderRewritePane({
     el.scrollBy({ left: delta, behavior: "smooth" });
   };
 
+  const hasMultiItems = session.items.length > 1;
+  useEffect(() => {
+    const el = pillsRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [hasMultiItems]);
+
   const items = session.items;
   const activeItem =
     items.find((it) => it.id === session.selectedId) ?? items[0] ?? null;
@@ -329,14 +344,6 @@ export function ReaderRewritePane({
             ref={pillsRef}
             className="reader-rw-pills"
             role="tablist"
-            onWheel={(e) => {
-              const el = pillsRef.current;
-              if (!el || el.scrollWidth <= el.clientWidth) return;
-              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                e.preventDefault();
-                el.scrollLeft += e.deltaY;
-              }
-            }}
           >
             {items.map((item) => {
               const selected = !previewAll && activeItem?.id === item.id;

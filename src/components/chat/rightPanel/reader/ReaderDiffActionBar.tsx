@@ -3,6 +3,7 @@ import { useSession } from "../../../../store/session";
 import { useReader, syncPendingDiffsForPath, type ReaderFileTab } from "../../../../store/reader";
 import { api } from "../../../../api/tauri";
 import type { PendingDiffLineRange } from "../../../../utils/inlineDiff";
+import { rejectLocalRewriteDiffs } from "./utils/localRewriteDiff";
 
 interface ReaderDiffActionBarProps {
   tab: ReaderFileTab;
@@ -46,13 +47,15 @@ export function ReaderDiffActionBar({
         if (accept) {
           for (const id of ids) confirmDiffBlock(tab.path, id, true);
         } else {
-          let revertText: string | null = null;
-          for (const id of [...ids].reverse()) {
-            const res = confirmDiffBlock(tab.path, id, false);
-            if (res?.revertText != null) revertText = res.revertText;
-          }
-          if (revertText != null) {
-            await api.writeProjectFile(sessionId, tab.path, revertText, tab.encoding, tab.hadBom);
+          const res = rejectLocalRewriteDiffs(tab.path, ids);
+          if (res?.revertText != null) {
+            await api.writeProjectFile(
+              sessionId,
+              tab.path,
+              res.revertText,
+              tab.encoding,
+              tab.hadBom,
+            );
           }
         }
         return;

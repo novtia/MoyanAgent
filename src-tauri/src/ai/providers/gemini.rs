@@ -2242,7 +2242,7 @@ mod tests {
 
     #[test]
     fn gemini_3_8_and_4_use_level_never_budget() {
-        for model in ["gemini-3.8-flash", "gemini-4-argon"] {
+        for model in ["gemini-3.8-flash", "gemini-4-argon", "gemini-helium"] {
             let mut req = sample_request(false);
             req.provider.sdk = VERTEX_SDK.into();
             req.model = model.into();

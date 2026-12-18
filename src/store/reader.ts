@@ -7,8 +7,9 @@ import type { PendingDiffRow } from "../types";
  * Renderable document kind.
  * - markdown / text → CodeMirror (and markdown preview)
  * - image / video / audio → inline media viewer (no decoded text)
+ * - epub → inline EPUB book reader (loaded via asset protocol)
  */
-export type ReaderFileType = "markdown" | "text" | "image" | "video" | "audio";
+export type ReaderFileType = "markdown" | "text" | "image" | "video" | "audio" | "epub";
 
 export type ReaderMediaFileType = Extract<ReaderFileType, "image" | "video" | "audio">;
 
@@ -29,6 +30,20 @@ export function isMediaFileType(
   fileType: ReaderFileType | null | undefined,
 ): fileType is ReaderMediaFileType {
   return fileType === "image" || fileType === "video" || fileType === "audio";
+}
+
+/** True when the tab should render the inline EPUB book reader. */
+export function isEpubFileType(
+  fileType: ReaderFileType | null | undefined,
+): fileType is "epub" {
+  return fileType === "epub";
+}
+
+/** True when the tab is a binary/non-text viewer (media or EPUB) without CodeMirror editing. */
+export function isNonTextFileType(
+  fileType: ReaderFileType | null | undefined,
+): boolean {
+  return isMediaFileType(fileType) || isEpubFileType(fileType);
 }
 
 /** Payload used when opening a document in the reader. */
@@ -55,6 +70,10 @@ export interface ReaderPendingDiff {
   textBefore: string;
   /** Full file content after this Edit. */
   textAfter: string;
+  /** Bound frozen chunk ID when created from local chunk rewrite. */
+  chunkId?: string;
+  /** Bound rewrite item ID when created from right-pane rewrite. */
+  rewriteItemId?: string;
 }
 
 /** One open file tab in the reader workspace. */
@@ -109,6 +128,12 @@ interface ReaderStore {
   ) => { block: ReaderPendingDiff; revertText: string | null } | null;
   confirmAllDiffs: (path: string) => void;
   rejectAllDiffs: (path: string) => { revertText: string } | null;
+  /** Remove specific pending diff blocks and replace tab text without disturbing other diffs. */
+  removePendingDiffsAndSetText: (
+    path: string,
+    removeIds: string[],
+    nextText: string,
+  ) => void;
   getTabByPath: (path: string) => ReaderFileTab | undefined;
   /** Rename/move a file or folder: update open tabs whose path equals or is under `from`. */
   remapPath: (from: string, to: string) => void;
@@ -232,6 +257,7 @@ export function inferFileType(path: string): ReaderFileType {
     return "markdown";
   }
   const ext = fileExt(path);
+  if (ext === ".epub") return "epub";
   if (IMAGE_EXTS.has(ext)) return "image";
   if (VIDEO_EXTS.has(ext)) return "video";
   if (AUDIO_EXTS.has(ext)) return "audio";
@@ -398,8 +424,8 @@ export function stripParagraphLabels(text: string): string {
 }
 
 function docToTab(doc: ReaderDoc): ReaderFileTab {
-  const media = isMediaFileType(doc.fileType);
-  const text = media ? "" : stripParagraphLabels(doc.text);
+  const nonText = isNonTextFileType(doc.fileType);
+  const text = nonText ? "" : stripParagraphLabels(doc.text);
   return {
     id: newTabId(),
     path: sanitizeReaderPath(doc.path),
@@ -407,8 +433,8 @@ function docToTab(doc: ReaderDoc): ReaderFileTab {
     fileType: doc.fileType,
     encoding: doc.encoding ?? DEFAULT_TEXT_ENCODING,
     hadBom: doc.hadBom ?? false,
-    chars: media ? 0 : countWords(text),
-    lines: media ? 0 : (doc.lines ?? text.split(/\n/).length),
+    chars: nonText ? 0 : countWords(text),
+    lines: nonText ? 0 : (doc.lines ?? text.split(/\n/).length),
     bytes: doc.bytes,
     truncated: doc.truncated,
     pendingDiffs: [],
@@ -544,8 +570,8 @@ export const useReader = create<ReaderStore>((set, get) => ({
         // Keep in-flight edits / pending diff hunks when re-opening from Read.
         if (existing.pendingDiffs.length > 0 || existing.dirty) return s;
 
-        const media = isMediaFileType(doc.fileType);
-        const cleanText = media ? "" : stripParagraphLabels(doc.text);
+        const nonText = isNonTextFileType(doc.fileType);
+        const cleanText = nonText ? "" : stripParagraphLabels(doc.text);
         tabs = s.tabs.map((t, i) =>
           i === idx
             ? {
@@ -554,8 +580,8 @@ export const useReader = create<ReaderStore>((set, get) => ({
                 fileType: doc.fileType,
                 encoding: doc.encoding ?? t.encoding,
                 hadBom: doc.hadBom ?? t.hadBom,
-                chars: media ? 0 : countWords(cleanText),
-                lines: media ? 0 : (doc.lines ?? cleanText.split(/\n/).length),
+                chars: nonText ? 0 : countWords(cleanText),
+                lines: nonText ? 0 : (doc.lines ?? cleanText.split(/\n/).length),
                 bytes: doc.bytes,
                 truncated: doc.truncated,
                 pendingDiffs: [],
@@ -615,19 +641,40 @@ export const useReader = create<ReaderStore>((set, get) => ({
       const idx = s.tabs.findIndex((t) => normalizeReaderPath(t.path) === key);
       if (idx < 0) return s;
       const prev = s.tabs[idx];
-      const deltaChars =
-        prev.chars != null && diff.before && diff.after
-          ? countWords(diff.after) - countWords(diff.before)
-          : null;
-      const nextChars =
-        deltaChars != null && prev.chars != null
-          ? Math.max(0, prev.chars + deltaChars)
-          : countWords(block.textAfter);
+      let nextPendingDiffs: ReaderPendingDiff[];
+      if (block.chunkId && block.id.startsWith("local-rewrite-")) {
+        const existingIdx = prev.pendingDiffs.findIndex(
+          (d) => d.chunkId === block.chunkId && d.id.startsWith("local-rewrite-"),
+        );
+        if (existingIdx >= 0) {
+          const existing = prev.pendingDiffs[existingIdx];
+          // Preserve the original pre-rewrite `before` text so re-applying a retried
+          // chunk keeps a single clean diff against the original chunk.
+          if (existing.before === block.after) {
+            nextPendingDiffs = prev.pendingDiffs.filter((_, i) => i !== existingIdx);
+          } else {
+            nextPendingDiffs = prev.pendingDiffs.map((d, i) =>
+              i === existingIdx
+                ? {
+                    ...block,
+                    before: existing.before,
+                    textBefore: existing.textBefore,
+                  }
+                : d,
+            );
+          }
+        } else {
+          nextPendingDiffs = [...prev.pendingDiffs, block];
+        }
+      } else {
+        nextPendingDiffs = [...prev.pendingDiffs, block];
+      }
+      const nextChars = countWords(block.textAfter);
       const tabs = s.tabs.map((t, i) =>
         i === idx
           ? {
               ...t,
-              pendingDiffs: [...t.pendingDiffs, block],
+              pendingDiffs: nextPendingDiffs,
               text: block.textAfter,
               chars: nextChars,
               lines: block.textAfter.split(/\n/).length,
@@ -758,6 +805,28 @@ export const useReader = create<ReaderStore>((set, get) => ({
       ),
     });
     return { revertText };
+  },
+
+  removePendingDiffsAndSetText: (path, removeIds, nextText) => {
+    const s = get();
+    const idx = findTabIndex(s.tabs, path);
+    if (idx < 0) return;
+    const removeSet = new Set(removeIds);
+    set({
+      tabs: s.tabs.map((t, i) =>
+        i === idx
+          ? {
+              ...t,
+              pendingDiffs: t.pendingDiffs.filter((d) => !removeSet.has(d.id)),
+              text: nextText,
+              chars: countWords(nextText),
+              lines: nextText.split(/\n/).length,
+              dirty: false,
+              saveError: false,
+            }
+          : t,
+      ),
+    });
   },
 
   getTabByPath: (path) => {
